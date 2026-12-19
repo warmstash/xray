@@ -21,14 +21,16 @@ if (testFiles.length === 0) {
 const require = createRequire(import.meta.url);
 const tsxCli = require.resolve("tsx/cli");
 const extraArgs = process.argv.slice(2);
+const hasExplicitFiles = extraArgs.some((arg) => !arg.startsWith("-"));
 const hasConcurrencyFlag = extraArgs.some((arg) =>
   arg.startsWith("--test-concurrency"),
 );
 const concurrencyArgs = hasConcurrencyFlag ? [] : ["--test-concurrency=1"];
+const filesToRun = hasExplicitFiles ? [] : testFiles;
 
 execFileSync(
   process.execPath,
-  [tsxCli, "--test", ...concurrencyArgs, ...extraArgs, ...testFiles],
+  [tsxCli, "--test", ...concurrencyArgs, ...extraArgs, ...filesToRun],
   {
     cwd: actionDir,
     stdio: "inherit",
