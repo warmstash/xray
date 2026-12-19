@@ -1,0 +1,235 @@
+import * as fs from "node:fs";
+import * as http from "node:http";
+import * as os from "node:os";
+import * as path from "node:path";
+import * as assert from "node:assert/strict";
+import { describe, it } from "node:test";
+import { runMain, runPost, runPre } from "../src/lifecycle";
+
+const REAL_BIN = path.resolve(__dirname, "../../target/release/xray");
+
+function makeTempDir(prefix: string): string {
+  return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+}
+
+function resetEnv(tmpDir: string, extra: Record<string, string> = {}): () => void {
+  const saved = { ...process.env };
+  for (const k of Object.keys(process.env)) {
+    if (k.startsWith("INPUT_") || k.startsWith("STATE_")) {
+      delete process.env[k];
+    }
+  }
+  const summaryFile = path.join(tmpDir, "step_summary.md");
+  const outputFile = path.join(tmpDir, "github_output.txt");
+  const stateFile = path.join(tmpDir, "github_state.txt");
+  process.env["RUNNER_TEMP"] = tmpDir;
+  process.env["GITHUB_WORKSPACE"] = tmpDir;
+  process.env["GITHUB_STEP_SUMMARY"] = summaryFile;
+  process.env["GITHUB_OUTPUT"] = outputFile;
+  process.env["GITHUB_STATE"] = stateFile;
+  process.env["GITHUB_RUN_ID"] = "12345";
+  process.env["GITHUB_RUN_ATTEMPT"] = "1";
+  process.env["GITHUB_REPOSITORY"] = "warmstash/xray";
+  process.env["RUNNER_NAME"] = "local-test-runner";
+  process.env["INPUT_FETCH-STEP-NAMES"] = "false";
+  process.env["INPUT_WRITE-SUMMARY"] = "true";
+  process.env["INPUT_TELEMETRY-LEVEL"] = "standard";
+  process.env["INPUT_SAMPLE-INTERVAL-MS"] = "250";
+  Object.assign(process.env, extra);
+  process.exitCode = 0;
+
+  return () => {
+    for (const k of Object.keys(process.env)) {
+      if (!(k in saved)) delete process.env[k];
+    }
+    Object.assign(process.env, saved);
+  };
+}
+
+function parseOutputs(filePath: string): Record<string, string> {
+  if (!fs.existsSync(filePath)) return {};
+  const text = fs.readFileSync(filePath, "utf8");
+  const out: Record<string, string> = {};
+  const lines = text.split("\n");
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i] ?? "";
+    const sep = line.indexOf("<<");
+    if (sep > 0) {
+      const key = line.slice(0, sep);
+      const delim = line.slice(sep + 2);
+      const vals: string[] = [];
+      i += 1;
+      while (i < lines.length && lines[i] !== delim) {
+        vals.push(lines[i] ?? "");
+        i += 1;
+      }
+      out[key] = vals.join("\n");
+    }
+  }
+  return out;
+}
+
+describe("lifecycle & chaos tests", () => {
+  it("runs full Linux happy path with real xray binary", async () => {
+    if (!fs.existsSync(REAL_BIN)) {
+      throw new Error(`Expected compiled binary at ${REAL_BIN}`);
+    }
+    const tmp = makeTempDir("xray-lc-happy-");
+    const restore = resetEnv(tmp, {
+      "INPUT_XRAY-PATH": REAL_BIN,
+    });
+    try {
+      await runPre({ platform: "linux", arch: process.arch });
+      runMain();
+      await new Promise((r) => setTimeout(r, 900));
+      await runPost();
+
+      assert.equal(process.exitCode, 0);
+      const stateDir = process.env["STATE_xray_state_dir"] ?? "";
+      assert.ok(fs.existsSync(path.join(stateDir, "init.json")));
+      assert.equal(fs.existsSync(path.join(stateDir, "sampler.pid")), false);
+
+      const outputs = parseOutputs(process.env["GITHUB_OUTPUT"] ?? "");
+      assert.ok(outputs["cpu-model"]);
+      assert.ok(outputs["cpu-cores"]);
+      assert.ok(outputs["root-disk"]);
+      assert.ok(outputs["kernel-version"]);
+      assert.ok(outputs["report-json-path"]);
+      assert.ok(outputs["report-md-path"]);
+
+      const report = JSON.parse(
+        fs.readFileSync(outputs["report-json-path"] ?? "", "utf8"),
+      ) as { schema_version: string; samples: unknown[] };
+      assert.equal(report.schema_version, "1.0");
+      assert.ok(report.samples.length >= 2);
+
+      const summary = fs.readFileSync(
+        process.env["GITHUB_STEP_SUMMARY"] ?? "",
+        "utf8",
+      );
+      assert.ok(summary.includes("## warmstash/xray · Job Flight Recorder"));
+    } finally {
+      restore();
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("chaos 1: bad xray-path and unreachable CDN fail open cleanly (exit 0)", async () => {
+    const tmp = makeTempDir("xray-lc-badbin-");
+    const restore = resetEnv(tmp, {
+      "INPUT_XRAY-PATH": path.join(tmp, "does-not-exist"),
+      "INPUT_BINARY-CDN-URL": "http://127.0.0.1:1",
+    });
+    try {
+      await runPre({
+        platform: "linux",
+        arch: process.arch,
+        skipLocalDiscovery: true,
+        githubReleasesBaseUrl: null,
+      });
+      runMain();
+      await runPost();
+      assert.equal(process.exitCode, 0);
+      assert.equal(process.env["STATE_xray_disabled"], "true");
+    } finally {
+      restore();
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("chaos 2: SIGKILL sampler mid-job still renders partial summary in post", async () => {
+    const tmp = makeTempDir("xray-lc-kill-");
+    const restore = resetEnv(tmp, {
+      "INPUT_XRAY-PATH": REAL_BIN,
+    });
+    try {
+      await runPre({ platform: "linux", arch: process.arch });
+      await new Promise((r) => setTimeout(r, 700));
+      const pid = Number.parseInt(process.env["STATE_xray_daemon_pid"] ?? "0", 10);
+      assert.ok(pid > 0);
+      process.kill(pid, "SIGKILL");
+      await new Promise((r) => setTimeout(r, 150));
+
+      await runPost();
+      assert.equal(process.exitCode, 0);
+      const summary = fs.readFileSync(
+        process.env["GITHUB_STEP_SUMMARY"] ?? "",
+        "utf8",
+      );
+      assert.ok(summary.includes("sampler-meta.json missing"));
+    } finally {
+      restore();
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("chaos 3: Jobs API 403 fails open and still renders summary", async () => {
+    const srv = http.createServer((_req, res) => {
+      res.writeHead(403);
+      res.end("forbidden");
+    });
+    await new Promise<void>((r) => srv.listen(0, "127.0.0.1", () => r()));
+    const addr = srv.address();
+    if (!addr || typeof addr === "string") throw new Error("bad addr");
+
+    const tmp = makeTempDir("xray-lc-403-");
+    const restore = resetEnv(tmp, {
+      "INPUT_XRAY-PATH": REAL_BIN,
+      "INPUT_FETCH-STEP-NAMES": "true",
+      "INPUT_GITHUB-TOKEN": "ghs_test",
+    });
+    try {
+      await runPre({ platform: "linux", arch: process.arch });
+      await new Promise((r) => setTimeout(r, 500));
+      await runPost({ apiBaseUrl: `http://127.0.0.1:${addr.port}` });
+      assert.equal(process.exitCode, 0);
+      const outputs = parseOutputs(process.env["GITHUB_OUTPUT"] ?? "");
+      assert.ok(outputs["report-json-path"]);
+    } finally {
+      await new Promise<void>((r) => srv.close(() => r()));
+      restore();
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("non-Linux matrix fallback emits valid report and summary without downloading binary", async () => {
+    for (const [plat, arch, expectedOs] of [
+      ["darwin", "arm64", "darwin"],
+      ["win32", "x64", "windows"],
+    ] as const) {
+      const tmp = makeTempDir(`xray-lc-${plat}-`);
+      const restore = resetEnv(tmp, {
+        "INPUT_BINARY-CDN-URL": "http://127.0.0.1:1",
+      });
+      try {
+        await runPre({
+          platform: plat,
+          arch,
+          skipLocalDiscovery: true,
+          githubReleasesBaseUrl: null,
+        });
+        runMain();
+        await runPost();
+        assert.equal(process.exitCode, 0);
+
+        const outputs = parseOutputs(process.env["GITHUB_OUTPUT"] ?? "");
+        assert.equal(outputs["root-disk"], "unknown");
+        const report = JSON.parse(
+          fs.readFileSync(outputs["report-json-path"] ?? "", "utf8"),
+        ) as { schema_version: string; hardware: { os_family: string }; samples: unknown[] };
+        assert.equal(report.schema_version, "1.0");
+        assert.equal(report.hardware.os_family, expectedOs);
+        assert.deepEqual(report.samples, []);
+
+        const summary = fs.readFileSync(
+          process.env["GITHUB_STEP_SUMMARY"] ?? "",
+          "utf8",
+        );
+        assert.ok(summary.includes("Linux-only"));
+      } finally {
+        restore();
+        fs.rmSync(tmp, { recursive: true, force: true });
+      }
+    }
+  });
+});

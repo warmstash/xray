@@ -1,0 +1,876 @@
+//! Comprehensive unit & integration tests for `xray-report`:
+//! bucketing, Amdahl ceiling, bottleneck badges, all 8 rules + negative guards,
+//! step alignment, bounded workspace forensics, and golden Markdown snapshot/escaping.
+
+use std::fs;
+use std::path::Path;
+use std::process::Command;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use xray_protocol::{
+    ApiStepRecord, ApiStepsInput, BottleneckBadge, CacheDirInfo, CollectorMeta, DiskTransport,
+    FindingSeverity, GitForensics, HardwareFingerprint, InitState, MountAvailEnd, MountInfo,
+    MtimeForensics, PhaseBucket, ProcessSpan, RunContextInput, Sample1Hz, SamplerRunOutput,
+    StepNameSource, StepSummary, StepWindow, StepWindowKind, StorageTopology, TelemetryLevel,
+    WorkspaceForensics, SCHEMA_VERSION,
+};
+use xray_report::{
+    align_and_rollup_steps, build_report, classify_bottleneck_badge, classify_step_bucket,
+    compute_amdahl, evaluate_findings, lookup_sku_info, parse_rfc3339_utc_ms,
+    reconcile_forensics_with_steps, render_markdown_summary, run_workspace_forensics,
+    AlignStepsInput, BuildReportInput,
+};
+
+fn base_hw(logical_cpus: u32, mem_total_mib: u64) -> HardwareFingerprint {
+    HardwareFingerprint {
+        os_family: "linux".to_string(),
+        arch: "x86_64".to_string(),
+        cpu_vendor: Some("GenuineIntel".to_string()),
+        cpu_model: "Intel(R) Xeon(R) Platinum 8573C".to_string(),
+        cpu_sku_key: Some("xeon-8573c".to_string()),
+        cpu_sku_tier: Some("fast".to_string()),
+        cpu_reference_index: None,
+        logical_cpus,
+        physical_cores: Some((logical_cpus / 2).max(1)),
+        hypervisor: Some("Microsoft Hyper-V".to_string()),
+        dmi_sys_vendor: Some("Microsoft Corporation".to_string()),
+        dmi_product_name: Some("Virtual Machine".to_string()),
+        dmi_bios_version: Some("UEFI".to_string()),
+        kernel_release: "6.11.0-1018-azure".to_string(),
+        kernel_advisories: Vec::new(),
+        mem_total_mib,
+        swap_total_mib: 4096,
+        erofs_loaded: false,
+        overlay_loaded: true,
+        psi_available: true,
+        region_hint: None,
+        asn_hint: None,
+    }
+}
+
+fn base_storage() -> StorageTopology {
+    StorageTopology {
+        mounts: vec![MountInfo {
+            path: "/".to_string(),
+            device: Some("/dev/root".to_string()),
+            parent_block_dev: Some("sda".to_string()),
+            dev_id: 2049,
+            fs_type: Some("ext4".to_string()),
+            transport: DiskTransport::ScsiOrVirtual,
+            is_ephemeral: false,
+            total_mib: 73_728,
+            start_avail_mib: 58_000,
+            min_avail_mib: 50_000,
+            end_avail_mib: 50_100,
+        }],
+        workspace_mount_path: Some("/".to_string()),
+        workspace_dev_id: Some(2049),
+        tmp_dev_id: Some(2049),
+        shm_dev_id: Some(27),
+        cross_device_workspace_tmp: false,
+        network_interfaces: vec!["eth0".to_string()],
+    }
+}
+
+fn make_sample(t_ms: u64, active_cores: f64, mem_used_mib: u64, mem_avail_mib: u64) -> Sample1Hz {
+    Sample1Hz {
+        t_ms,
+        active_cores,
+        cpu_user_pct: 25.0,
+        cpu_sys_pct: 2.0,
+        cpu_iowait_pct: 0.5,
+        cpu_steal_pct: 0.0,
+        per_core_busy_pct: vec![95.0, 5.0, 2.0, 1.0],
+        mem_used_mib,
+        mem_avail_mib,
+        mem_cached_mib: 2000,
+        mem_dirty_mib: 16,
+        swap_used_mib: 0,
+        psi_cpu_some_pct: Some(0.4),
+        psi_mem_some_pct: Some(0.0),
+        psi_mem_full_pct: Some(0.0),
+        psi_io_some_pct: Some(0.3),
+        psi_io_full_pct: Some(0.1),
+        disk_read_kib_s: 1024,
+        disk_write_kib_s: 2048,
+        disk_read_iops: 10,
+        disk_write_iops: 20,
+        disk_io_util_pct: 2.0,
+        net_rx_kib_s: 0,
+        net_tx_kib_s: 0,
+        root_avail_mib: 50_000,
+    }
+}
+
+fn make_step(index: usize, name: &str, bucket: PhaseBucket, duration_ms: u64) -> StepSummary {
+    StepSummary {
+        index,
+        api_step_number: Some((index + 1) as u32),
+        name: name.to_string(),
+        name_source: StepNameSource::GithubApi,
+        bucket,
+        conclusion: Some("success".to_string()),
+        start_ms: 0,
+        end_ms: duration_ms,
+        duration_ms,
+        sample_count: (duration_ms / 1000).max(1) as u32,
+        avg_active_cores: 1.0,
+        p95_active_cores: 1.2,
+        max_single_core_pct: 95.0,
+        cpu_user_pct: 25.0,
+        cpu_sys_pct: 2.0,
+        cpu_iowait_pct: 0.5,
+        cpu_steal_pct: 0.0,
+        peak_mem_used_mib: 2000,
+        min_mem_avail_mib: 14_000,
+        peak_swap_used_mib: 0,
+        psi_cpu_some_avg_pct: Some(0.4),
+        psi_mem_some_avg_pct: Some(0.0),
+        psi_mem_full_max_pct: Some(0.0),
+        psi_io_some_avg_pct: Some(0.3),
+        psi_io_full_max_pct: Some(0.1),
+        disk_read_mib: 10.0,
+        disk_write_mib: 10.0,
+        disk_io_util_avg_pct: 2.0,
+        net_rx_mib: 0.0,
+        net_tx_mib: 0.0,
+        bottleneck_badge: BottleneckBadge::SingleCoreBound,
+        observed_commands: Vec::new(),
+    }
+}
+
+fn empty_report(logical_cpus: u32, mem_total_mib: u64) -> xray_protocol::XrayReport {
+    let init = InitState {
+        schema_version: SCHEMA_VERSION.to_string(),
+        xray_version: "0.1.0".to_string(),
+        telemetry_level: TelemetryLevel::Standard,
+        pre_started_at_utc: "2026-12-19T12:00:00.000Z".to_string(),
+        pre_started_at_ms: 1_797_681_600_000,
+        runner_worker_pid: None,
+        excluded_pids: Vec::new(),
+        hardware: base_hw(logical_cpus, mem_total_mib),
+        storage: base_storage(),
+    };
+    let sampler_output = SamplerRunOutput {
+        schema_version: SCHEMA_VERSION.to_string(),
+        started_at_ms: 1_797_681_600_000,
+        ended_at_ms: 1_797_681_700_000,
+        step_windows: Vec::new(),
+        process_spans: Vec::new(),
+        mount_avail: Vec::new(),
+        collector_meta: CollectorMeta {
+            sample_interval_ms: 1000,
+            proc_poll_interval_ms: 250,
+            samples_collected: 0,
+            samples_dropped: 0,
+            process_spans_total: 0,
+            process_spans_capped: false,
+            sampler_cpu_ms: 10,
+            sampler_cpu_pct: 0.1,
+            sampler_peak_rss_kib: 2192,
+            forensics_ms: 0,
+            warnings: Vec::new(),
+        },
+    };
+    build_report(BuildReportInput {
+        init,
+        sampler_output,
+        samples: Vec::new(),
+        forensics: None,
+        api_steps: None,
+        context: RunContextInput::default(),
+        post_ended_at_utc: Some("2026-12-19T12:01:40.000Z".to_string()),
+    })
+}
+
+#[test]
+fn sku_lookup_returns_curated_entries() {
+    let info = lookup_sku_info(Some("xeon-8573c")).expect("xeon-8573c exists");
+    assert_eq!(info.class_label, "fast (Emerald Rapids)");
+    assert!(lookup_sku_info(Some("unknown-sku")).is_none());
+    assert!(lookup_sku_info(None).is_none());
+}
+
+#[test]
+fn canonical_bucketing_covers_all_10_buckets_and_precedence() {
+    assert_eq!(
+        classify_step_bucket("Set up job", None, &[]),
+        PhaseBucket::Setup
+    );
+    assert_eq!(
+        classify_step_bucket("Checkout repo", Some("actions/checkout"), &[]),
+        PhaseBucket::Checkout
+    );
+    assert_eq!(
+        classify_step_bucket("Post Checkout repo", Some("actions/checkout"), &[]),
+        PhaseBucket::PostCleanup
+    );
+    assert_eq!(
+        classify_step_bucket("Post Setup ccache cache", None, &[]),
+        PhaseBucket::CacheLifecycle
+    );
+    assert_eq!(
+        classify_step_bucket("Install Linux dependencies", None, &[]),
+        PhaseBucket::OsToolchain
+    );
+    assert_eq!(
+        classify_step_bucket("Install dependencies", None, &[]),
+        PhaseBucket::Dependencies
+    );
+    assert_eq!(
+        classify_step_bucket("Build packages", None, &[]),
+        PhaseBucket::Build
+    );
+    assert_eq!(
+        classify_step_bucket("Run eslint & typecheck", None, &[]),
+        PhaseBucket::LintTypecheck
+    );
+    assert_eq!(
+        classify_step_bucket("Run unit tests", None, &[]),
+        PhaseBucket::Test
+    );
+    assert_eq!(
+        classify_step_bucket("Complete job", None, &[]),
+        PhaseBucket::PostCleanup
+    );
+    assert_eq!(
+        classify_step_bucket("Custom step", None, &[]),
+        PhaseBucket::Other
+    );
+    // Opaque `run:` fallback via observed_commands.
+    assert_eq!(
+        classify_step_bucket("run: shell", None, &["cargo test --workspace".to_string()]),
+        PhaseBucket::Test
+    );
+    assert_eq!(
+        classify_step_bucket("run: shell", None, &["apt-get install -y".to_string()]),
+        PhaseBucket::OsToolchain
+    );
+
+    let steps = vec![
+        make_step(0, "Build", PhaseBucket::Build, 80_000),
+        make_step(1, "Cache", PhaseBucket::CacheLifecycle, 20_000),
+    ];
+    let amdahl = compute_amdahl(&steps, 100_000);
+    assert_eq!(amdahl.total_wall_ms, 100_000);
+    assert_eq!(amdahl.buckets[0].bucket, PhaseBucket::Build);
+    assert_eq!(amdahl.buckets[0].zero_ceiling_speedup, Some(5.0));
+    assert_eq!(amdahl.buckets[1].zero_ceiling_speedup, Some(1.25));
+}
+
+#[test]
+fn bottleneck_badges_respect_priority_and_3s_gate() {
+    // < 3s always yields None.
+    let short = make_step(0, "Quick", PhaseBucket::Build, 2_500);
+    assert_eq!(classify_bottleneck_badge(&short, 4), BottleneckBadge::None);
+
+    // 1. Memory/PSI beats CPU saturation.
+    let mut mem = make_step(0, "Compile", PhaseBucket::Build, 10_000);
+    mem.avg_active_cores = 3.9;
+    mem.psi_mem_full_max_pct = Some(3.0);
+    assert_eq!(
+        classify_bottleneck_badge(&mem, 4),
+        BottleneckBadge::MemoryPsiPressure
+    );
+
+    // 2. Disk I/O Bound.
+    let mut disk = make_step(0, "Unpack", PhaseBucket::Build, 10_000);
+    disk.psi_io_some_avg_pct = Some(12.0);
+    disk.avg_active_cores = 3.5;
+    assert_eq!(
+        classify_bottleneck_badge(&disk, 4),
+        BottleneckBadge::DiskIoBound
+    );
+
+    // 3. CPU-Saturated (Multi-Core).
+    let mut cpu = make_step(0, "Build", PhaseBucket::Build, 10_000);
+    cpu.avg_active_cores = 3.2;
+    assert_eq!(
+        classify_bottleneck_badge(&cpu, 4),
+        BottleneckBadge::CpuSaturatedMulti
+    );
+
+    // 4. Single-Core Bound.
+    let mut sc = make_step(0, "Typecheck", PhaseBucket::LintTypecheck, 10_000);
+    sc.avg_active_cores = 1.05;
+    sc.max_single_core_pct = 98.0;
+    assert_eq!(
+        classify_bottleneck_badge(&sc, 4),
+        BottleneckBadge::SingleCoreBound
+    );
+
+    // 5. Network/Mirror Bound.
+    let mut net = make_step(0, "Apt", PhaseBucket::OsToolchain, 10_000);
+    net.avg_active_cores = 0.5;
+    net.max_single_core_pct = 40.0;
+    net.net_rx_mib = 80.0;
+    assert_eq!(
+        classify_bottleneck_badge(&net, 4),
+        BottleneckBadge::NetworkMirrorBound
+    );
+
+    // 6. Idle/External Wait.
+    let mut idle = make_step(0, "Wait", PhaseBucket::Other, 10_000);
+    idle.avg_active_cores = 0.1;
+    idle.max_single_core_pct = 15.0;
+    idle.disk_io_util_avg_pct = 5.0;
+    idle.net_rx_mib = 1.0;
+    assert_eq!(
+        classify_bottleneck_badge(&idle, 4),
+        BottleneckBadge::IdleExternalWait
+    );
+
+    // 7. Balanced/Light fallback.
+    let mut bal = make_step(0, "Mix", PhaseBucket::Build, 10_000);
+    bal.avg_active_cores = 2.1;
+    bal.max_single_core_pct = 70.0;
+    assert_eq!(
+        classify_bottleneck_badge(&bal, 4),
+        BottleneckBadge::BalancedLight
+    );
+}
+
+#[test]
+fn rules_001_through_008_trigger_and_guard_properly() {
+    // XRAY-001: 4-core trigger vs high-RAM guard vs 2-core downgrade.
+    let mut r1 = empty_report(4, 16_000);
+    r1.steps = vec![make_step(
+        0,
+        "Typecheck",
+        PhaseBucket::LintTypecheck,
+        45_000,
+    )];
+    r1.samples = (0..45)
+        .map(|i| make_sample((i + 1) * 1000, 1.1, 3_000, 13_000))
+        .collect();
+    let f1 = evaluate_findings(&r1);
+    assert!(f1
+        .iter()
+        .any(|f| f.id == "XRAY-001" && f.severity == FindingSeverity::Warning));
+
+    let mut r1_high_mem = r1.clone();
+    r1_high_mem.samples[10].mem_used_mib = 12_000; // >60% of 16,000
+    assert!(!evaluate_findings(&r1_high_mem)
+        .iter()
+        .any(|f| f.id == "XRAY-001"));
+
+    let mut r1_two_core = empty_report(2, 8_000);
+    r1_two_core.steps = vec![make_step(
+        0,
+        "Typecheck",
+        PhaseBucket::LintTypecheck,
+        45_000,
+    )];
+    r1_two_core.samples = (0..45)
+        .map(|i| make_sample((i + 1) * 1000, 1.0, 2_000, 6_000))
+        .collect();
+    assert!(evaluate_findings(&r1_two_core)
+        .iter()
+        .any(|f| f.id == "XRAY-001" && f.severity == FindingSeverity::Info));
+
+    // XRAY-002: OS/Toolchain >= 20s and >= 15%.
+    let mut r2 = empty_report(4, 16_000);
+    r2.steps = vec![
+        make_step(0, "Install Linux deps", PhaseBucket::OsToolchain, 25_000),
+        make_step(1, "Build", PhaseBucket::Build, 75_000),
+    ];
+    r2.amdahl = Some(compute_amdahl(&r2.steps, 100_000));
+    assert!(evaluate_findings(&r2).iter().any(|f| f.id == "XRAY-002"));
+    let mut r2_small = empty_report(4, 16_000);
+    r2_small.steps = vec![
+        make_step(0, "Install Linux deps", PhaseBucket::OsToolchain, 10_000),
+        make_step(1, "Build", PhaseBucket::Build, 90_000),
+    ];
+    r2_small.amdahl = Some(compute_amdahl(&r2_small.steps, 100_000));
+    assert!(!evaluate_findings(&r2_small)
+        .iter()
+        .any(|f| f.id == "XRAY-002"));
+
+    // XRAY-003: Cache ceiling honesty check (trigger vs no-cache guard).
+    let mut r3 = empty_report(4, 16_000);
+    r3.steps = vec![
+        make_step(0, "Restore cache", PhaseBucket::CacheLifecycle, 5_000),
+        make_step(1, "Build", PhaseBucket::Build, 95_000),
+    ];
+    r3.amdahl = Some(compute_amdahl(&r3.steps, 100_000));
+    assert!(evaluate_findings(&r3)
+        .iter()
+        .any(|f| f.id == "XRAY-003" && f.severity == FindingSeverity::Info));
+    let mut r3_no_cache = empty_report(4, 16_000);
+    r3_no_cache.steps = vec![make_step(0, "Build", PhaseBucket::Build, 100_000)];
+    r3_no_cache.amdahl = Some(compute_amdahl(&r3_no_cache.steps, 100_000));
+    assert!(!evaluate_findings(&r3_no_cache)
+        .iter()
+        .any(|f| f.id == "XRAY-003"));
+
+    // XRAY-004: fetch-depth: 0 suspected.
+    let mut r4 = empty_report(4, 16_000);
+    r4.workspace_forensics = Some(WorkspaceForensics {
+        scanned: true,
+        scan_duration_ms: 20,
+        truncated: false,
+        git: Some(GitForensics {
+            is_repo: true,
+            is_shallow: false,
+            commit_count_capped: Some(500),
+            fetch_depth_zero_suspected: true,
+            checkout_step_ms: Some(12_000),
+        }),
+        mtime: None,
+        cache_dirs: Vec::new(),
+    });
+    assert!(evaluate_findings(&r4).iter().any(|f| f.id == "XRAY-004"));
+
+    // XRAY-005: mtime reset triggers ONLY when mtime-sensitive native tool ran.
+    let mut r5 = empty_report(4, 16_000);
+    r5.workspace_forensics = Some(WorkspaceForensics {
+        scanned: true,
+        scan_duration_ms: 20,
+        truncated: false,
+        git: None,
+        mtime: Some(MtimeForensics {
+            files_sampled: 200,
+            dominant_window_epoch_s: Some(1_797_681_605),
+            fraction_within_5s: 0.95,
+            uniform_reset_detected: true,
+        }),
+        cache_dirs: Vec::new(),
+    });
+    // JS-only guard: does NOT fire without native build tool.
+    r5.process_spans = vec![ProcessSpan {
+        step_index: Some(0),
+        pid: 100,
+        ppid: 1,
+        start_ms: 100,
+        end_ms: 5000,
+        duration_ms: 4900,
+        comm: "node".to_string(),
+        argv_redacted: "eslint --cache".to_string(),
+        cpu_ms: 4000,
+        peak_rss_mib: 200,
+        read_mib: 1.0,
+        write_mib: 1.0,
+        truncated: false,
+    }];
+    assert!(!evaluate_findings(&r5).iter().any(|f| f.id == "XRAY-005"));
+    r5.process_spans[0].comm = "cargo".to_string();
+    r5.process_spans[0].argv_redacted = "cargo build".to_string();
+    assert!(evaluate_findings(&r5).iter().any(|f| f.id == "XRAY-005"));
+
+    // XRAY-006: triggers on uncached .eslintcache, suppressed when truncated or high RX.
+    let mut r6 = empty_report(4, 16_000);
+    r6.steps = vec![make_step(0, "Lint", PhaseBucket::LintTypecheck, 30_000)];
+    r6.workspace_forensics = Some(WorkspaceForensics {
+        scanned: true,
+        scan_duration_ms: 15,
+        truncated: false,
+        git: None,
+        mtime: None,
+        cache_dirs: vec![CacheDirInfo {
+            path_label: ".eslintcache".to_string(),
+            kind: "eslint_cache".to_string(),
+            exists: true,
+            bytes: 4096,
+            file_count: 1,
+            truncated: false,
+        }],
+    });
+    assert!(evaluate_findings(&r6).iter().any(|f| f.id == "XRAY-006"));
+    r6.workspace_forensics.as_mut().unwrap().truncated = true;
+    assert!(!evaluate_findings(&r6).iter().any(|f| f.id == "XRAY-006"));
+    r6.workspace_forensics.as_mut().unwrap().truncated = false;
+    let mut cache_step = make_step(1, "Restore cache", PhaseBucket::CacheLifecycle, 5_000);
+    cache_step.net_rx_mib = 25.0;
+    r6.steps.push(cache_step);
+    assert!(!evaluate_findings(&r6).iter().any(|f| f.id == "XRAY-006"));
+
+    // XRAY-007: warning vs critical vs empty-mount guard.
+    let mut r7 = empty_report(4, 16_000);
+    r7.samples = vec![make_sample(1000, 1.0, 15_200, 800)];
+    assert!(evaluate_findings(&r7)
+        .iter()
+        .any(|f| f.id == "XRAY-007" && f.severity == FindingSeverity::Warning));
+    r7.samples[0].mem_avail_mib = 300;
+    assert!(evaluate_findings(&r7)
+        .iter()
+        .any(|f| f.id == "XRAY-007" && f.severity == FindingSeverity::Critical));
+    let mut r7_empty = empty_report(4, 0);
+    r7_empty.storage.mounts.clear();
+    assert!(!evaluate_findings(&r7_empty)
+        .iter()
+        .any(|f| f.id == "XRAY-007"));
+
+    // XRAY-008: quiet on light job; fires on heavy writes with unused /mnt NVMe or kernel advisory.
+    let mut r8 = empty_report(4, 16_000);
+    r8.storage.mounts.push(MountInfo {
+        path: "/mnt".to_string(),
+        device: Some("/dev/nvme0n1p1".to_string()),
+        parent_block_dev: Some("nvme0n1".to_string()),
+        dev_id: 66305,
+        fs_type: Some("ext4".to_string()),
+        transport: DiskTransport::Nvme,
+        is_ephemeral: true,
+        total_mib: 100_000,
+        start_avail_mib: 95_000,
+        min_avail_mib: 95_000,
+        end_avail_mib: 95_000,
+    });
+    r8.samples = vec![make_sample(1000, 1.0, 2000, 14_000)];
+    assert!(!evaluate_findings(&r8).iter().any(|f| f.id == "XRAY-008"));
+    r8.samples[0].disk_io_util_pct = 40.0;
+    assert!(evaluate_findings(&r8).iter().any(|f| f.id == "XRAY-008"));
+    r8.samples[0].disk_io_util_pct = 1.0;
+    r8.hardware
+        .kernel_advisories
+        .push("Linux 7.0.0 advisory".to_string());
+    assert!(evaluate_findings(&r8).iter().any(|f| f.id == "XRAY-008"));
+}
+
+#[test]
+fn step_alignment_overlays_api_names_and_falls_back() {
+    let base_ms = parse_rfc3339_utc_ms("2026-12-19T12:00:00.000Z").expect("valid rfc3339");
+    let windows = vec![
+        StepWindow {
+            index: 0,
+            pid: 101,
+            start_time_ticks: 10,
+            label: "actions/checkout".to_string(),
+            action_slug: Some("actions/checkout".to_string()),
+            kind: StepWindowKind::JsAction,
+            start_ms: 1_000,
+            end_ms: Some(11_000),
+            observed_commands: vec!["git fetch".to_string()],
+        },
+        StepWindow {
+            index: 1,
+            pid: 102,
+            start_time_ticks: 20,
+            label: "run: shell".to_string(),
+            action_slug: None,
+            kind: StepWindowKind::ShellRun,
+            start_ms: 12_000,
+            end_ms: Some(22_000),
+            observed_commands: vec!["cargo test --workspace".to_string()],
+        },
+    ];
+    let api = ApiStepsInput {
+        job_name: Some("CI".to_string()),
+        steps: vec![
+            ApiStepRecord {
+                number: 1,
+                name: "Set up job".to_string(),
+                status: Some("completed".to_string()),
+                conclusion: Some("success".to_string()),
+                started_at_ms: Some(base_ms),
+                completed_at_ms: Some(base_ms + 900),
+                started_at: None,
+                completed_at: None,
+            },
+            ApiStepRecord {
+                number: 2,
+                name: "Pre warmstash/xray@v1".to_string(),
+                status: Some("completed".to_string()),
+                conclusion: Some("success".to_string()),
+                started_at_ms: Some(base_ms + 900),
+                completed_at_ms: Some(base_ms + 1_000),
+                started_at: None,
+                completed_at: None,
+            },
+            ApiStepRecord {
+                number: 3,
+                name: "Checkout repo".to_string(),
+                status: Some("completed".to_string()),
+                conclusion: Some("success".to_string()),
+                started_at_ms: Some(base_ms + 1_200),
+                completed_at_ms: Some(base_ms + 10_800),
+                started_at: None,
+                completed_at: None,
+            },
+            ApiStepRecord {
+                number: 4,
+                name: "Run tests".to_string(),
+                status: Some("completed".to_string()),
+                conclusion: Some("success".to_string()),
+                started_at_ms: Some(base_ms + 12_100),
+                completed_at_ms: Some(base_ms + 21_900),
+                started_at: None,
+                completed_at: None,
+            },
+        ],
+    };
+    let samples: Vec<Sample1Hz> = (1..=22)
+        .map(|i| make_sample(i * 1000, 1.0, 2000, 14_000))
+        .collect();
+
+    let (src, steps) = align_and_rollup_steps(&AlignStepsInput {
+        started_at_ms: base_ms,
+        ended_at_ms: base_ms + 23_000,
+        sample_interval_ms: 1000,
+        logical_cpus: 4,
+        step_windows: &windows,
+        api_steps: Some(&api),
+        samples: &samples,
+    });
+    assert_eq!(src, StepNameSource::GithubApi);
+    assert!(!steps.iter().any(|s| s.name.contains("warmstash/xray")));
+    let test_step = steps
+        .iter()
+        .find(|s| s.name == "Run tests")
+        .expect("aligned");
+    assert_eq!(test_step.start_ms, 12_000);
+    assert_eq!(test_step.end_ms, 22_000);
+    assert_eq!(test_step.bucket, PhaseBucket::Test);
+    assert_eq!(test_step.observed_commands, vec!["cargo test --workspace"]);
+
+    // RunnerWorker-only fallback enriches `run: shell`.
+    let (rw_src, rw_steps) = align_and_rollup_steps(&AlignStepsInput {
+        started_at_ms: base_ms,
+        ended_at_ms: base_ms + 23_000,
+        sample_interval_ms: 1000,
+        logical_cpus: 4,
+        step_windows: &windows,
+        api_steps: None,
+        samples: &samples,
+    });
+    assert_eq!(rw_src, StepNameSource::RunnerWorker);
+    assert_eq!(rw_steps[1].name, "run: cargo test --workspace");
+
+    // Empty-window fallback.
+    let (fb_src, fb_steps) = align_and_rollup_steps(&AlignStepsInput {
+        started_at_ms: base_ms,
+        ended_at_ms: base_ms + 5_000,
+        sample_interval_ms: 1000,
+        logical_cpus: 4,
+        step_windows: &[],
+        api_steps: None,
+        samples: &samples[..5],
+    });
+    assert_eq!(fb_src, StepNameSource::Fallback);
+    assert_eq!(fb_steps.len(), 1);
+    assert_eq!(fb_steps[0].name, "Job execution");
+}
+
+#[test]
+fn workspace_forensics_probes_git_eslintcache_and_respects_minimal() {
+    let uniq = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or(Duration::ZERO)
+        .as_nanos();
+    let root = std::env::temp_dir().join(format!("xray-forensics-test-{uniq}"));
+    let _ = fs::remove_dir_all(&root);
+    let repo = root.join("repo");
+    fs::create_dir_all(repo.join("apps/web")).unwrap();
+    fs::write(repo.join("apps/web/.eslintcache"), vec![b'x'; 2048]).unwrap();
+
+    // Minimal mode skips completely.
+    let min = run_workspace_forensics(Some(&repo), None, TelemetryLevel::Minimal);
+    assert!(!min.scanned);
+    assert_eq!(min.cache_dirs, []);
+
+    // Create a non-shallow git repo with 60 tracked files written right now (uniform mtime).
+    let ok = Command::new("git")
+        .args(["init", "-b", "main"])
+        .current_dir(&repo)
+        .status()
+        .expect("git init")
+        .success();
+    assert!(ok);
+    for i in 0..60 {
+        fs::write(repo.join(format!("f{i}.txt")), "hello\n").unwrap();
+    }
+    let _ = Command::new("git")
+        .args(["config", "user.email", "test@example.com"])
+        .current_dir(&repo)
+        .status();
+    let _ = Command::new("git")
+        .args(["config", "user.name", "Test"])
+        .current_dir(&repo)
+        .status();
+    let _ = Command::new("git")
+        .args(["add", "."])
+        .current_dir(&repo)
+        .status();
+    let _ = Command::new("git")
+        .args(["commit", "-m", "init"])
+        .current_dir(&repo)
+        .status();
+
+    let mut wf = run_workspace_forensics(Some(&repo), None, TelemetryLevel::Standard);
+    assert!(wf.scanned);
+    assert!(
+        wf.scan_duration_ms < 100,
+        "expected <100ms forensics, got {}ms",
+        wf.scan_duration_ms
+    );
+    let git = wf.git.as_ref().expect("git probed");
+    assert!(git.is_repo);
+    assert!(!git.is_shallow);
+    assert_eq!(git.commit_count_capped, Some(1));
+
+    let mtime = wf.mtime.as_ref().expect("mtime probed");
+    assert_eq!(mtime.files_sampled, 61);
+    assert!(mtime.fraction_within_5s >= 0.99);
+
+    // Nested `.eslintcache` is reported ONLY under fixed label `.eslintcache`.
+    let eslint = wf
+        .cache_dirs
+        .iter()
+        .find(|d| d.kind == "eslint_cache")
+        .expect("eslintcache found");
+    assert_eq!(eslint.path_label, ".eslintcache");
+    assert_eq!(eslint.bytes, 2048);
+
+    // Reconciling with a Checkout step occurring right now marks `uniform_reset_detected`.
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or(Duration::ZERO)
+        .as_millis() as u64;
+    let steps = vec![make_step(0, "Checkout", PhaseBucket::Checkout, 8_000)];
+    reconcile_forensics_with_steps(&mut wf, &steps, now_ms.saturating_sub(2_000));
+    assert!(wf.mtime.as_ref().unwrap().uniform_reset_detected);
+
+    // Shallow marker detection.
+    fs::write(
+        repo.join(".git/shallow"),
+        "0000000000000000000000000000000000000000\n",
+    )
+    .unwrap();
+    let shallow_wf = run_workspace_forensics(Some(&repo), None, TelemetryLevel::Standard);
+    assert!(shallow_wf.git.unwrap().is_shallow);
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn golden_markdown_snapshot_and_xss_escaping() {
+    let base_ms = 1_797_681_600_000u64;
+    let init = InitState {
+        schema_version: SCHEMA_VERSION.to_string(),
+        xray_version: "0.1.0".to_string(),
+        telemetry_level: TelemetryLevel::Standard,
+        pre_started_at_utc: "2026-12-19T12:00:00.000Z".to_string(),
+        pre_started_at_ms: base_ms,
+        runner_worker_pid: Some(10),
+        excluded_pids: Vec::new(),
+        hardware: base_hw(4, 16_000),
+        storage: base_storage(),
+    };
+    let sampler_output = SamplerRunOutput {
+        schema_version: SCHEMA_VERSION.to_string(),
+        started_at_ms: base_ms,
+        ended_at_ms: base_ms + 100_000,
+        step_windows: Vec::new(),
+        process_spans: vec![ProcessSpan {
+            step_index: Some(2),
+            pid: 500,
+            ppid: 100,
+            start_ms: 40_000,
+            end_ms: 95_000,
+            duration_ms: 55_000,
+            comm: "node".to_string(),
+            argv_redacted: "tsc --noEmit".to_string(),
+            cpu_ms: 53_000,
+            peak_rss_mib: 2048,
+            read_mib: 10.0,
+            write_mib: 2.0,
+            truncated: false,
+        }],
+        mount_avail: vec![MountAvailEnd {
+            path: "/".to_string(),
+            min_avail_mib: 49_800,
+            end_avail_mib: 50_000,
+        }],
+        collector_meta: CollectorMeta {
+            sample_interval_ms: 1000,
+            proc_poll_interval_ms: 250,
+            samples_collected: 100,
+            samples_dropped: 0,
+            process_spans_total: 1,
+            process_spans_capped: false,
+            sampler_cpu_ms: 85,
+            sampler_cpu_pct: 0.09,
+            sampler_peak_rss_kib: 2192,
+            forensics_ms: 12,
+            warnings: Vec::new(),
+        },
+    };
+    let api_steps = ApiStepsInput {
+        job_name: Some("CI".to_string()),
+        steps: vec![
+            ApiStepRecord {
+                number: 1,
+                name: "Install Linux dependencies".to_string(),
+                status: Some("completed".to_string()),
+                conclusion: Some("success".to_string()),
+                started_at_ms: Some(base_ms),
+                completed_at_ms: Some(base_ms + 30_000),
+                started_at: None,
+                completed_at: None,
+            },
+            ApiStepRecord {
+                number: 2,
+                name: "Restore cache".to_string(),
+                status: Some("completed".to_string()),
+                conclusion: Some("success".to_string()),
+                started_at_ms: Some(base_ms + 30_000),
+                completed_at_ms: Some(base_ms + 35_000),
+                started_at: None,
+                completed_at: None,
+            },
+            ApiStepRecord {
+                number: 3,
+                name: "Typecheck".to_string(),
+                status: Some("completed".to_string()),
+                conclusion: Some("success".to_string()),
+                started_at_ms: Some(base_ms + 35_000),
+                completed_at_ms: Some(base_ms + 100_000),
+                started_at: None,
+                completed_at: None,
+            },
+        ],
+    };
+    let samples: Vec<Sample1Hz> = (1..=100)
+        .map(|i| make_sample(i * 1000, if i <= 30 { 0.8 } else { 1.1 }, 3200, 12_800))
+        .collect();
+
+    let report = build_report(BuildReportInput {
+        init,
+        sampler_output,
+        samples,
+        forensics: None,
+        api_steps: Some(api_steps),
+        context: RunContextInput {
+            runner_image_os: Some("ubuntu24".to_string()),
+            runner_image_version: Some("20261215.1.0".to_string()),
+            ..RunContextInput::default()
+        },
+        post_ended_at_utc: Some("2026-12-19T12:01:40.000Z".to_string()),
+    });
+
+    let md = render_markdown_summary(&report, None);
+    assert!(
+        md.len() < 35 * 1024,
+        "summary exceeded 35 KiB: {}",
+        md.len()
+    );
+    assert!(!md.contains('\x1b'), "ANSI escape leaked into summary");
+
+    let golden_path =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/golden_summary.md");
+    if std::env::var_os("UPDATE_GOLDEN").is_some() {
+        fs::create_dir_all(golden_path.parent().unwrap()).unwrap();
+        fs::write(&golden_path, &md).unwrap();
+    }
+    let expected =
+        fs::read_to_string(&golden_path).expect("tests/fixtures/golden_summary.md must exist");
+    assert_eq!(md, expected);
+
+    // Verify escaping of malicious step names (pipes, backticks, HTML tags, ANSI codes).
+    let mut hostile = report;
+    hostile.steps[2].name =
+        "Evil | `step` <script>alert(1)</script> \x1b[31mRED\x1b[0m".to_string();
+    let hostile_md = render_markdown_summary(&hostile, None);
+    assert!(!hostile_md.contains("<script>"));
+    assert!(!hostile_md.contains('\x1b'));
+    assert!(hostile_md.contains("Evil \\| 'step' &lt;script&gt;alert(1)&lt;/script&gt; RED"));
+}

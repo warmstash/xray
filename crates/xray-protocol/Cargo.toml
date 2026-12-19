@@ -1,0 +1,14 @@
+[package]
+name = "xray-protocol"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Canonical v1 telemetry schema and daemon handoff structs for warmstash/xray"
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+
+[lints]
+workspace = true

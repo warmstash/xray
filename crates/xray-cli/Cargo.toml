@@ -1,0 +1,21 @@
+[package]
+name = "xray-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Static CLI binary for warmstash/xray (init and sample)"
+
+[[bin]]
+name = "xray"
+path = "src/main.rs"
+
+[dependencies]
+xray-protocol = { workspace = true }
+xray-report = { workspace = true }
+xray-sampler = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+
+[lints]
+workspace = true

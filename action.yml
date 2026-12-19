@@ -1,0 +1,81 @@
+name: 'WarmStash X-Ray'
+description: 'Zero-backend, fail-open job-local GitHub Actions flight recorder and resource X-Ray report'
+author: 'WarmStash Team'
+
+inputs:
+  github-token:
+    description: 'Optional token for one read-only Jobs API call in post to overlay exact YAML step names. Set empty string to disable API access.'
+    required: false
+    default: ${{ github.token }}
+  fetch-step-names:
+    description: 'When true and github-token is non-empty, fetch exact step names/numbers in post (3s timeout, fail-open).'
+    required: false
+    default: 'true'
+  telemetry-level:
+    description: 'Collection privacy level: standard (default) or minimal (hardware + aggregate 1 Hz metrics only).'
+    required: false
+    default: 'standard'
+  write-summary:
+    description: 'Append rendered Markdown report to $GITHUB_STEP_SUMMARY.'
+    required: false
+    default: 'true'
+  summary-title:
+    description: 'Optional heading override for the rendered Markdown summary.'
+    required: false
+    default: ''
+  report-path:
+    description: 'Optional directory or file prefix to copy xray-report.json and xray-summary.md for actions/upload-artifact.'
+    required: false
+    default: ''
+  sample-interval-ms:
+    description: 'System /proc sampling interval in milliseconds (clamped 250..=5000).'
+    required: false
+    default: '1000'
+  xray-version:
+    description: 'Version tag of xray binary to download (e.g. v0.1.0 or latest).'
+    required: false
+    default: 'latest'
+  xray-path:
+    description: 'Optional path to a pre-installed xray binary (skips download).'
+    required: false
+    default: ''
+  binary-cdn-url:
+    description: 'Override base URL for .zst binary distribution (set empty string to force GitHub Releases fallback).'
+    required: false
+    default: 'https://releases.warmstash.com'
+
+outputs:
+  cpu-model:
+    description: 'Detected CPU model name (emitted in main and post).'
+  cpu-cores:
+    description: 'Detected logical vCPU count (emitted in main and post).'
+  root-disk:
+    description: 'Parent block device backing / (emitted in main and post).'
+  kernel-version:
+    description: 'Kernel release string (emitted in main and post).'
+  report-json-path:
+    description: 'Absolute path to generated xray-report.json.'
+  report-md-path:
+    description: 'Absolute path to generated xray-summary.md.'
+  avg-active-cores:
+    description: 'Job-average active CPU cores.'
+  peak-mem-used-mib:
+    description: 'Peak used memory (MemTotal - MemAvailable) in MiB.'
+  min-root-avail-mib:
+    description: 'Minimum available disk space on / in MiB.'
+  net-rx-mib:
+    description: 'Total received network traffic in MiB.'
+  net-tx-mib:
+    description: 'Total transmitted network traffic in MiB.'
+  top-bottleneck:
+    description: 'Bottleneck badge of the longest classified step (or none).'
+  findings-count:
+    description: 'Number of deterministic diagnostic findings emitted.'
+
+runs:
+  using: 'node24'
+  pre: 'dist/pre.js'
+  pre-if: 'always()'
+  main: 'dist/main.js'
+  post: 'dist/post.js'
+  post-if: 'always()'

@@ -1,0 +1,4 @@
+/target
+/action/node_modules
+*.zst
+*.sha256
