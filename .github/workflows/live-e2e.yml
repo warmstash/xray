@@ -90,7 +90,7 @@ jobs:
 
       - name: WarmStash X-Ray
         id: xray
-        uses: ./ # zizmor: ignore[self-repository]
+        uses: warmstash/xray@v1 # zizmor: ignore[unpinned-uses]
         with:
           report-path: ${{ runner.temp }}/dogfood-xray/
 
