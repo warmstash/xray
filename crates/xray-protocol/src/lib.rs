@@ -8,11 +8,11 @@ pub const SCHEMA_VERSION: &str = "1.0";
 
 pub use schema::{
     AmdahlBucket, AmdahlSummary, BottleneckBadge, CacheDirInfo, CollectorMeta, DiskTransport,
-    Finding, FindingSeverity, GitForensics, HardwareFingerprint, MountInfo, MtimeForensics,
-    PhaseBucket, ProcessSpan, RunContext, Sample1Hz, StepNameSource, StepSummary, StepWindowKind,
-    StorageTopology, TelemetryLevel, WorkspaceForensics, XrayReport,
+    FailureAutopsy, Finding, FindingSeverity, GitForensics, HardwareFingerprint, MountInfo,
+    MtimeForensics, PhaseBucket, ProcessSpan, RunContext, Sample1Hz, StepNameSource, StepSummary,
+    StepWindowKind, StorageTopology, TelemetryLevel, ToolRollup, WorkspaceForensics, XrayReport,
 };
 pub use state::{
     ApiStepRecord, ApiStepsInput, InitState, MountAvailEnd, PidIdentity, RunContextInput,
-    SamplerRunOutput, StepWindow,
+    SamplerRunOutput, StageMarker, StepWindow,
 };

@@ -33,6 +33,7 @@ interface InitSummaryJson {
 interface ReportSummaryJson {
   report_json_path: string;
   report_md_path: string;
+  report_html_path?: string;
   avg_active_cores: number;
   peak_mem_used_mib: number;
   min_root_avail_mib: number | null;
@@ -119,6 +120,12 @@ export async function runPre(overrides: LifecycleOverrides = {}): Promise<void> 
     });
     const daemonPid = child.pid ?? 0;
     child.unref();
+
+    core.exportVariable("XRAY_MARKER_FILE", path.join(stateDir, "markers.jsonl"));
+    core.exportVariable("WARMSTASH_XRAY_BIN", xrayBin);
+    if (path.basename(xrayBin) === "xray") {
+      core.addPath(path.dirname(xrayBin));
+    }
 
     core.saveState("xray_mode", "linux");
     core.saveState("xray_bin", xrayBin);
@@ -272,7 +279,7 @@ export async function runPost(overrides: LifecycleOverrides = {}): Promise<void>
       }
     }
 
-    const { reportJsonPath, reportMdPath } = resolveOutputPaths(
+    const { reportJsonPath, reportMdPath, reportHtmlPath } = resolveOutputPaths(
       stateDir,
       config.reportPath,
     );
@@ -285,6 +292,9 @@ export async function runPost(overrides: LifecycleOverrides = {}): Promise<void>
       "--out-md",
       reportMdPath,
     ];
+    if (config.writeHtml) {
+      reportArgs.push("--out-html", reportHtmlPath);
+    }
     if (apiStepsPath) {
       reportArgs.push("--api-steps", apiStepsPath);
     }
@@ -315,6 +325,9 @@ export async function runPost(overrides: LifecycleOverrides = {}): Promise<void>
     }
     core.setOutput("report-json-path", summary.report_json_path);
     core.setOutput("report-md-path", summary.report_md_path);
+    if (summary.report_html_path) {
+      core.setOutput("report-html-path", summary.report_html_path);
+    }
     core.setOutput("avg-active-cores", String(summary.avg_active_cores));
     core.setOutput("peak-mem-used-mib", String(summary.peak_mem_used_mib));
     core.setOutput("min-root-avail-mib", String(summary.min_root_avail_mib ?? 0));

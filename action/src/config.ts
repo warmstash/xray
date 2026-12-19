@@ -11,6 +11,7 @@ export interface ActionConfig {
   fetchStepNames: boolean;
   telemetryLevel: TelemetryLevel;
   writeSummary: boolean;
+  writeHtml: boolean;
   summaryTitle: string;
   reportPath: string;
   sampleIntervalMs: number;
@@ -55,6 +56,7 @@ export function loadConfig(): ActionConfig {
     fetchStepNames: parseBool(core.getInput("fetch-step-names"), true),
     telemetryLevel: parseTelemetryLevel(core.getInput("telemetry-level")),
     writeSummary: parseBool(core.getInput("write-summary"), true),
+    writeHtml: parseBool(core.getInput("write-html"), true),
     summaryTitle: core.getInput("summary-title"),
     reportPath: core.getInput("report-path"),
     sampleIntervalMs: parseIntervalMs(core.getInput("sample-interval-ms")),
@@ -79,6 +81,7 @@ export function resolveStateDir(env: NodeJS.ProcessEnv = process.env): string {
 export interface OutputPaths {
   reportJsonPath: string;
   reportMdPath: string;
+  reportHtmlPath: string;
 }
 
 export function resolveOutputPaths(
@@ -90,6 +93,7 @@ export function resolveOutputPaths(
     return {
       reportJsonPath: path.join(stateDir, "xray-report.json"),
       reportMdPath: path.join(stateDir, "xray-summary.md"),
+      reportHtmlPath: path.join(stateDir, "xray-report.html"),
     };
   }
   const resolved = path.resolve(trimmed);
@@ -105,6 +109,7 @@ export function resolveOutputPaths(
     return {
       reportJsonPath: path.join(resolved, "xray-report.json"),
       reportMdPath: path.join(resolved, "xray-summary.md"),
+      reportHtmlPath: path.join(resolved, "xray-report.html"),
     };
   }
   if (resolved.endsWith(".json")) {
@@ -112,10 +117,12 @@ export function resolveOutputPaths(
     return {
       reportJsonPath: resolved,
       reportMdPath: `${stem}.md`,
+      reportHtmlPath: `${stem}.html`,
     };
   }
   return {
     reportJsonPath: `${resolved}.json`,
     reportMdPath: `${resolved}.md`,
+    reportHtmlPath: `${resolved}.html`,
   };
 }

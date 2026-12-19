@@ -17,16 +17,25 @@ On Linux (`x64`/`arm64`), `pre` captures hardware/storage topology and starts th
 
 On macOS and Windows matrix runners, `xray` gracefully emits a basic hardware/duration fallback card and exits `0`.
 
+## Capabilities (`v0.2.0`)
+
+- **Stage Footprint & Amdahl Breakdown:** CPU (`Avg Cores` · `Core-s`), Peak RAM (`+Δ`), Storage `Δ` (`/` and distinct `/mnt` / workspace mounts), Disk R/W, and Net RX/TX per stage (`Cache Restore` and `Cache Save` split cleanly).
+- **Vital Sign Timeline & Mermaid Charts:** 48-bin `STAGE` ribbon, time axis, `SPACE` disk-delta sparkline, plus collapsible `mermaid` `xychart-beta` and `gantt` charts.
+- **Sub-Stage Markers (`xray mark`):** On Linux runners, `warmstash/xray` exports `$XRAY_MARKER_FILE` and adds `xray` to `PATH` so monolithic `run:` steps can record named phases (`xray mark "compile"`).
+- **Grouped Tool Rollups & Failure Autopsy:** Aggregates child processes by `(step, comm)` with Disk R/W and promotes a trailing-10s `Failure Autopsy` banner on failed jobs.
+- **SKU-Aware Local Diff (`xray diff`) & Self-Contained HTML:** Emits zero-CDN `xray-report.html` (`write-html: true`, `report-html-path` output) and compares any two JSON reports via `xray diff base.json head.json`.
+- **Fast Live E2E Harness:** [live-e2e.yml](.github/workflows/live-e2e.yml) verifies real multi-stage CPU/RAM/Disk `+/-` attribution, `xray mark`, `xray diff`, Failure Autopsy, and live `uses: ./` dogfooding across `ubuntu-24.04`, `ubuntu-24.04-arm`, `macos-15`, and `windows-latest`.
+
 ## Layout
 
-- `action.yml`: GitHub Action metadata (`node20`, `pre`/`main`/`post` with `pre-if`/`post-if: always()`).
+- `action.yml`: GitHub Action metadata (`node24`, `pre`/`main`/`post` with `pre-if`/`post-if: always()`).
 - `action/`: Zero-runtime-dependency TypeScript wrapper (`core`, `config`, `binary`, `api`, `fallback`, `lifecycle`).
 - `dist/`: Committed minified esbuild bundles (`pre.js`, `main.js`, `post.js`, `<60 KiB` total).
 - `crates/xray-protocol`: Canonical `schema_version: "1.0"` structs and handoff state types.
 - `crates/xray-sampler`: Linux `/proc`, `/sys`, PSI, `statvfs`, `CONFIG_PROC_CHILDREN` subtree tracking, strict allowlist-only `argv` redactor, and background daemon.
-- `crates/xray-report`: Bounded `<100 ms` workspace forensics, step alignment, 10 Amdahl phase buckets, 7 bottleneck badges, deterministic rules `XRAY-001`–`XRAY-008`, and Markdown renderer.
-- `crates/xray-cli`: Zero-dependency CLI binary (`init`, `sample`, `forensics`, `report`, `<400 KiB .zst`).
-- `.github/workflows/`: `ci.yml` and static musl `release.yml`.
+- `crates/xray-report`: Bounded `<100 ms` workspace forensics, step alignment, sub-stage marker splitting, stage footprint & Amdahl breakdown, 7 bottleneck badges, grouped tool rollups, Failure Autopsy, deterministic rules `XRAY-001`–`XRAY-013`, Markdown + Mermaid renderer, `diff`, and standalone HTML report.
+- `crates/xray-cli`: Zero-dependency CLI binary (`init`, `sample`, `forensics`, `mark`, `diff`, `report`, `<500 KiB .zst`).
+- `.github/workflows/`: `ci.yml`, `live-e2e.yml`, and static musl `release.yml`.
 
 ## Verification
 

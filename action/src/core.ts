@@ -99,3 +99,26 @@ export function appendSummary(markdown: string): void {
   const suffix = markdown.endsWith("\n") ? "" : "\n";
   fs.appendFileSync(summaryPath, `${markdown}${suffix}`, "utf8");
 }
+
+export function exportVariable(name: string, value: string): void {
+  process.env[name] = value;
+  const envFile = process.env["GITHUB_ENV"];
+  if (envFile) {
+    fs.appendFileSync(envFile, prepareKeyValueMessage(name, value), "utf8");
+  }
+}
+
+export function addPath(dir: string): void {
+  if (!dir) {
+    return;
+  }
+  const sep = process.platform === "win32" ? ";" : ":";
+  const cur = process.env["PATH"] ?? "";
+  if (!cur.split(sep).includes(dir)) {
+    process.env["PATH"] = cur ? `${dir}${sep}${cur}` : dir;
+  }
+  const pathFile = process.env["GITHUB_PATH"];
+  if (pathFile) {
+    fs.appendFileSync(pathFile, `${dir}\n`, "utf8");
+  }
+}

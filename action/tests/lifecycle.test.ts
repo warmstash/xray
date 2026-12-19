@@ -96,6 +96,12 @@ describe("lifecycle & chaos tests", () => {
       assert.ok(outputs["kernel-version"]);
       assert.ok(outputs["report-json-path"]);
       assert.ok(outputs["report-md-path"]);
+      assert.ok(outputs["report-html-path"]);
+      assert.ok(process.env["XRAY_MARKER_FILE"]?.endsWith("markers.jsonl"));
+
+      const html = fs.readFileSync(outputs["report-html-path"] ?? "", "utf8");
+      assert.ok(html.includes("<script id=\"xray-data\" type=\"application/json\">"));
+      assert.ok(!html.includes("https://"));
 
       const report = JSON.parse(
         fs.readFileSync(outputs["report-json-path"] ?? "", "utf8"),
@@ -108,6 +114,7 @@ describe("lifecycle & chaos tests", () => {
         "utf8",
       );
       assert.ok(summary.includes("## warmstash/xray · Job Flight Recorder"));
+      assert.ok(summary.includes("Stage Footprint & Amdahl Breakdown"));
     } finally {
       restore();
       fs.rmSync(tmp, { recursive: true, force: true });

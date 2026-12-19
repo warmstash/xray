@@ -1,0 +1,120 @@
+name: Live Analytics E2E
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      include_failure_demo:
+        description: "Also exercise Failure Autopsy rendering on a synthetic failed step"
+        required: false
+        type: boolean
+        default: true
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  verify-analytics-e2e:
+    name: Verify Analytics Pipeline (ubuntu-24.04)
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      actions: read
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: stable
+
+      - name: Build release xray binary
+        run: cargo build --release --locked -p xray-cli
+
+      - name: Run synthetic multi-stage E2E (markers, CPU, RAM, Disk +/-, diff, failure autopsy)
+        env:
+          INCLUDE_FAILURE_DEMO: ${{ inputs.include_failure_demo || 'true' }}
+        run: node action/scripts/live-e2e.mjs "$PWD/target/release/xray" "$RUNNER_TEMP/xray-e2e"
+
+      - name: Upload E2E report artifacts
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: xray-live-e2e-reports
+          path: |
+            ${{ runner.temp }}/xray-e2e/head/xray-report.json
+            ${{ runner.temp }}/xray-e2e/head/xray-summary.md
+            ${{ runner.temp }}/xray-e2e/head/xray-report.html
+            ${{ runner.temp }}/xray-e2e/head/xray-diff.md
+          retention-days: 7
+          if-no-files-found: warn
+
+  dogfood-live-action:
+    name: Dogfood Live Action (${{ matrix.os }})
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+      actions: read
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            runner: ubuntu-24.04
+          - os: ubuntu-24.04-arm
+            runner: ubuntu-24.04-arm
+          - os: macos-15
+            runner: macos-15
+          - os: windows-latest
+            runner: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: WarmStash X-Ray
+        id: xray
+        uses: ./ # zizmor: ignore[self-repository]
+        with:
+          report-path: ${{ runner.temp }}/dogfood-xray/
+
+      - name: Synthetic multi-stage workload
+        shell: bash
+        env:
+          XRAY_CPU_MODEL: ${{ steps.xray.outputs.cpu-model }}
+          XRAY_CPU_CORES: ${{ steps.xray.outputs.cpu-cores }}
+        run: |
+          set -euo pipefail
+          if command -v xray >/dev/null 2>&1; then
+            xray mark "dogfood-cpu" || true
+          fi
+          PY=$(command -v python3 || command -v python || true)
+          if [ -n "$PY" ]; then
+            "$PY" -c "import time; end=time.time()+3; exec('while time.time()<end:\n sum(range(4000))')"
+          else
+            sleep 3
+          fi
+          if command -v xray >/dev/null 2>&1; then
+            xray mark "dogfood-disk" || true
+          fi
+          blob="$RUNNER_TEMP/dogfood-128m.bin"
+          dd if=/dev/zero of="$blob" bs=1M count=128 status=none
+          sleep 2
+          rm -f "$blob"
+          echo "Hardware: ${XRAY_CPU_MODEL} (${XRAY_CPU_CORES} vCPU)"

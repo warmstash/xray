@@ -3,7 +3,9 @@
 
 pub mod badges;
 pub mod buckets;
+pub mod diff;
 pub mod forensics;
+pub mod html;
 pub mod markdown;
 pub mod rules;
 pub mod skus;
@@ -14,16 +16,21 @@ use std::path::PathBuf;
 use thiserror::Error;
 use xray_protocol::{
     ApiStepsInput, InitState, RunContext, RunContextInput, Sample1Hz, SamplerRunOutput,
-    WorkspaceForensics, XrayReport, SCHEMA_VERSION,
+    StageMarker, WorkspaceForensics, XrayReport, SCHEMA_VERSION,
 };
 
 pub use badges::{badge_display_label, classify_bottleneck_badge};
-pub use buckets::{bucket_display_label, classify_step_bucket, compute_amdahl};
+pub use buckets::{bucket_display_label, bucket_stage_code, classify_step_bucket, compute_amdahl};
+pub use diff::{diff_reports, render_diff_markdown, ReportDiff, StepDiff};
 pub use forensics::{reconcile_forensics_with_steps, run_workspace_forensics};
+pub use html::render_html_report;
 pub use markdown::render_markdown_summary;
 pub use rules::evaluate_findings;
 pub use skus::{lookup_sku_info, SkuReference};
-pub use steps::{align_and_rollup_steps, parse_rfc3339_utc_ms, AlignStepsInput};
+pub use steps::{
+    align_and_rollup_steps, compute_failure_autopsy, parse_rfc3339_utc_ms,
+    reconcile_spans_and_build_tool_rollups, AlignStepsInput,
+};
 
 /// Errors produced by `xray-report` operations.
 #[derive(Debug, Error)]
@@ -46,8 +53,39 @@ pub struct BuildReportInput {
     pub samples: Vec<Sample1Hz>,
     pub forensics: Option<WorkspaceForensics>,
     pub api_steps: Option<ApiStepsInput>,
+    pub markers: Vec<StageMarker>,
     pub context: RunContextInput,
     pub post_ended_at_utc: Option<String>,
+}
+
+/// Parses optional `markers.jsonl` (either JSONL `{"ts_ms":...,"name":"..."}` or `<ts_ms>\t<name>`).
+#[must_use]
+pub fn parse_markers_text(text: &str) -> Vec<StageMarker> {
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Ok(m) = serde_json::from_str::<StageMarker>(trimmed) {
+            if !m.name.trim().is_empty() {
+                out.push(m);
+            }
+            continue;
+        }
+        if let Some((ts_s, name)) = trimmed.split_once('\t') {
+            if let Ok(ts_ms) = ts_s.trim().parse::<u64>() {
+                let label = name.trim();
+                if !label.is_empty() {
+                    out.push(StageMarker {
+                        ts_ms,
+                        name: label.to_string(),
+                    });
+                }
+            }
+        }
+    }
+    out
 }
 
 /// Assembles a complete canonical `XrayReport` (step alignment, Amdahl, forensics reconcile, rules).
@@ -72,9 +110,13 @@ pub fn build_report(input: BuildReportInput) -> XrayReport {
         logical_cpus: input.init.hardware.logical_cpus,
         step_windows: &input.sampler_output.step_windows,
         api_steps: input.api_steps.as_ref(),
+        markers: &input.markers,
         samples: &input.samples,
     });
 
+    let mut process_spans = input.sampler_output.process_spans;
+    let tool_rollups = reconcile_spans_and_build_tool_rollups(&mut process_spans, &steps);
+    let failure_autopsy = compute_failure_autopsy(&steps, &input.samples);
     let amdahl = compute_amdahl(&steps, job_duration_ms);
 
     let mut forensics = input.forensics;
@@ -117,9 +159,11 @@ pub fn build_report(input: BuildReportInput) -> XrayReport {
         storage,
         samples: input.samples,
         steps,
-        process_spans: input.sampler_output.process_spans,
+        process_spans,
         workspace_forensics: forensics,
         amdahl: Some(amdahl),
+        tool_rollups,
+        failure_autopsy,
         findings: Vec::new(),
         collector_meta,
     };

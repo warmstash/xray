@@ -19,6 +19,10 @@ inputs:
     description: 'Append rendered Markdown report to $GITHUB_STEP_SUMMARY.'
     required: false
     default: 'true'
+  write-html:
+    description: 'Write self-contained interactive xray-report.html alongside xray-report.json.'
+    required: false
+    default: 'true'
   summary-title:
     description: 'Optional heading override for the rendered Markdown summary.'
     required: false
@@ -57,6 +61,8 @@ outputs:
     description: 'Absolute path to generated xray-report.json.'
   report-md-path:
     description: 'Absolute path to generated xray-summary.md.'
+  report-html-path:
+    description: 'Absolute path to generated self-contained xray-report.html (when write-html is true).'
   avg-active-cores:
     description: 'Job-average active CPU cores.'
   peak-mem-used-mib:

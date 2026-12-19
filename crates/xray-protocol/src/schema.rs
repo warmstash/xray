@@ -41,6 +41,8 @@ pub enum PhaseBucket {
     Setup,
     Checkout,
     OsToolchain,
+    CacheRestore,
+    CacheSave,
     CacheLifecycle,
     Dependencies,
     Build,
@@ -105,6 +107,10 @@ pub struct XrayReport {
     pub workspace_forensics: Option<WorkspaceForensics>,
     #[serde(default)]
     pub amdahl: Option<AmdahlSummary>,
+    #[serde(default)]
+    pub tool_rollups: Vec<ToolRollup>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure_autopsy: Option<FailureAutopsy>,
     #[serde(default)]
     pub findings: Vec<Finding>,
     pub collector_meta: CollectorMeta,
@@ -265,6 +271,10 @@ pub struct Sample1Hz {
     pub net_rx_kib_s: u64,
     pub net_tx_kib_s: u64,
     pub root_avail_mib: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_avail_mib: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mnt_avail_mib: Option<u64>,
 }
 
 /// Per-step rolled-up resource summary and bottleneck classification.
@@ -284,12 +294,18 @@ pub struct StepSummary {
     pub sample_count: u32,
     pub avg_active_cores: f64,
     pub p95_active_cores: f64,
+    #[serde(default)]
+    pub cpu_core_seconds: f64,
     pub max_single_core_pct: f64,
     pub cpu_user_pct: f64,
     pub cpu_sys_pct: f64,
     pub cpu_iowait_pct: f64,
     pub cpu_steal_pct: f64,
+    #[serde(default)]
+    pub start_mem_used_mib: u64,
     pub peak_mem_used_mib: u64,
+    #[serde(default)]
+    pub peak_mem_delta_mib: i64,
     pub min_mem_avail_mib: u64,
     pub peak_swap_used_mib: u64,
     #[serde(default)]
@@ -305,11 +321,21 @@ pub struct StepSummary {
     pub disk_read_mib: f64,
     pub disk_write_mib: f64,
     pub disk_io_util_avg_pct: f64,
+    #[serde(default)]
+    pub disk_space_delta_mib: i64,
+    #[serde(default)]
+    pub peak_disk_space_delta_mib: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_root_avail_mib: Option<u64>,
     pub net_rx_mib: f64,
     pub net_tx_mib: f64,
     pub bottleneck_badge: BottleneckBadge,
     #[serde(default)]
     pub observed_commands: Vec<String>,
+    #[serde(default)]
+    pub is_substage: bool,
+    #[serde(default)]
+    pub skipped: bool,
 }
 
 /// Allowlist-redacted child process span.
@@ -391,7 +417,7 @@ pub struct AmdahlSummary {
     pub buckets: Vec<AmdahlBucket>,
 }
 
-/// Single bucket row within the Amdahl breakdown.
+/// Single bucket row within the Amdahl breakdown and per-stage footprint rollup.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AmdahlBucket {
     pub bucket: PhaseBucket,
@@ -400,10 +426,64 @@ pub struct AmdahlBucket {
     pub fraction: f64,
     #[serde(default)]
     pub zero_ceiling_speedup: Option<f64>,
+    #[serde(default)]
     pub step_count: u32,
+    #[serde(default)]
+    pub avg_active_cores: f64,
+    #[serde(default)]
+    pub cpu_core_seconds: f64,
+    #[serde(default)]
+    pub peak_mem_used_mib: u64,
+    #[serde(default)]
+    pub peak_mem_delta_mib: i64,
+    #[serde(default)]
+    pub disk_space_delta_mib: i64,
+    #[serde(default)]
+    pub disk_read_mib: f64,
+    #[serde(default)]
+    pub disk_write_mib: f64,
+    #[serde(default)]
+    pub net_rx_mib: f64,
+    #[serde(default)]
+    pub net_tx_mib: f64,
 }
 
-/// Deterministic diagnostic finding (`XRAY-001` through `XRAY-008`).
+/// Aggregated resource footprint for a tool binary (`comm`) within a step.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ToolRollup {
+    #[serde(default)]
+    pub step_index: Option<usize>,
+    pub comm: String,
+    #[serde(default)]
+    pub sample_argv: String,
+    pub invocations: u32,
+    pub total_duration_ms: u64,
+    pub total_cpu_ms: u64,
+    pub peak_rss_mib: u64,
+    pub total_read_mib: f64,
+    pub total_write_mib: f64,
+}
+
+/// Automated trailing-window diagnosis when one or more steps fail.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FailureAutopsy {
+    #[serde(default)]
+    pub failed_steps: Vec<String>,
+    pub primary_failed_step: String,
+    pub primary_failed_duration_ms: u64,
+    pub likely_cause: String,
+    pub diagnosis: String,
+    pub trailing_avg_active_cores: f64,
+    pub trailing_peak_mem_mib: u64,
+    pub trailing_min_mem_avail_mib: u64,
+    pub trailing_peak_swap_mib: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trailing_min_root_avail_mib: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trailing_psi_mem_full_max_pct: Option<f64>,
+}
+
+/// Deterministic diagnostic finding (`XRAY-001` through `XRAY-013`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Finding {
     pub id: String,

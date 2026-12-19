@@ -1,4 +1,4 @@
-//! Canonical 10-bucket workflow phase classification and Amdahl "0.0s Ceiling" calculation.
+//! Canonical workflow phase classification, stage footprint rollups, and Amdahl "0.0s Ceiling".
 
 use std::collections::BTreeMap;
 
@@ -11,6 +11,8 @@ pub const fn bucket_display_label(bucket: PhaseBucket) -> &'static str {
         PhaseBucket::Setup => "Setup/Provisioning",
         PhaseBucket::Checkout => "Checkout",
         PhaseBucket::OsToolchain => "OS/Toolchain Install",
+        PhaseBucket::CacheRestore => "Cache Restore",
+        PhaseBucket::CacheSave => "Cache Save",
         PhaseBucket::CacheLifecycle => "Cache Lifecycle",
         PhaseBucket::Dependencies => "Dependencies",
         PhaseBucket::Build => "Build/Compile",
@@ -28,6 +30,8 @@ pub const fn bucket_short_label(bucket: PhaseBucket) -> &'static str {
         PhaseBucket::Setup => "Setup",
         PhaseBucket::Checkout => "Checkout",
         PhaseBucket::OsToolchain => "OS/Toolchain",
+        PhaseBucket::CacheRestore => "Cache Restore",
+        PhaseBucket::CacheSave => "Cache Save",
         PhaseBucket::CacheLifecycle => "Cache",
         PhaseBucket::Dependencies => "Dependencies",
         PhaseBucket::Build => "Build/Compile",
@@ -38,7 +42,26 @@ pub const fn bucket_short_label(bucket: PhaseBucket) -> &'static str {
     }
 }
 
-/// Classifies a step into one of the 10 canonical buckets using name/action slug first,
+/// Single-character ribbon code used in the Vital Sign Timeline `STAGE` track.
+#[must_use]
+pub const fn bucket_stage_code(bucket: PhaseBucket) -> char {
+    match bucket {
+        PhaseBucket::Setup => 'S',
+        PhaseBucket::Checkout => 'C',
+        PhaseBucket::OsToolchain => 'O',
+        PhaseBucket::CacheRestore => 'R',
+        PhaseBucket::CacheSave => 'V',
+        PhaseBucket::CacheLifecycle => 'K',
+        PhaseBucket::Dependencies => 'D',
+        PhaseBucket::Build => 'B',
+        PhaseBucket::LintTypecheck => 'L',
+        PhaseBucket::Test => 'T',
+        PhaseBucket::PostCleanup => 'P',
+        PhaseBucket::Other => '.',
+    }
+}
+
+/// Classifies a step into a canonical bucket using name/action slug first,
 /// falling back to allowlist-redacted `observed_commands` for opaque `run:` steps.
 #[must_use]
 pub fn classify_step_bucket(
@@ -50,9 +73,9 @@ pub fn classify_step_bucket(
     let low_slug = action_slug.map(str::to_ascii_lowercase);
     let slug = low_slug.as_deref().unwrap_or("");
 
-    // 1. Cache lifecycle (must beat generic `post *` rule).
-    if matches_cache_lifecycle(&low_name, slug) {
-        return PhaseBucket::CacheLifecycle;
+    // 1. Cache restore / save (must beat generic `post *` rule).
+    if let Some(cache_bucket) = classify_cache_bucket(&low_name, slug) {
+        return cache_bucket;
     }
     // 2. Post/Cleanup.
     if low_name.starts_with("post ")
@@ -143,17 +166,17 @@ pub fn classify_step_bucket(
     PhaseBucket::Other
 }
 
-fn matches_cache_lifecycle(low_name: &str, slug: &str) -> bool {
+fn classify_cache_bucket(low_name: &str, slug: &str) -> Option<PhaseBucket> {
+    if slug == "actions/cache/save"
+        || (low_name.starts_with("post ") && low_name.contains("cache"))
+        || contains_any(low_name, &["save cache", "cache save", "upload cache"])
+    {
+        return Some(PhaseBucket::CacheSave);
+    }
     if matches!(
         slug,
-        "actions/cache" | "warmstash/cache" | "swatinem/rust-cache"
-    ) {
-        return true;
-    }
-    if low_name.starts_with("post ") && low_name.contains("cache") {
-        return true;
-    }
-    contains_any(
+        "actions/cache" | "actions/cache/restore" | "warmstash/cache" | "swatinem/rust-cache"
+    ) || contains_any(
         low_name,
         &[
             "actions/cache",
@@ -163,15 +186,16 @@ fn matches_cache_lifecycle(low_name: &str, slug: &str) -> bool {
             "rust cache",
             "cache pre",
             "cache restore",
-            "cache save",
             "restore cache",
-            "save cache",
             "restore git mtimes",
             "setup pnpm store cache",
             "setup tuned cache",
             "setup ccache cache",
         ],
-    )
+    ) {
+        return Some(PhaseBucket::CacheRestore);
+    }
+    None
 }
 
 fn matches_os_toolchain(low_name: &str, slug: &str) -> bool {
@@ -295,37 +319,78 @@ fn bucket_order_key(bucket: PhaseBucket) -> u8 {
         PhaseBucket::Setup => 0,
         PhaseBucket::Checkout => 1,
         PhaseBucket::OsToolchain => 2,
-        PhaseBucket::CacheLifecycle => 3,
-        PhaseBucket::Dependencies => 4,
-        PhaseBucket::Build => 5,
-        PhaseBucket::LintTypecheck => 6,
-        PhaseBucket::Test => 7,
-        PhaseBucket::PostCleanup => 8,
-        PhaseBucket::Other => 9,
+        PhaseBucket::CacheRestore => 3,
+        PhaseBucket::CacheLifecycle => 4,
+        PhaseBucket::Dependencies => 5,
+        PhaseBucket::Build => 6,
+        PhaseBucket::LintTypecheck => 7,
+        PhaseBucket::Test => 8,
+        PhaseBucket::CacheSave => 9,
+        PhaseBucket::PostCleanup => 10,
+        PhaseBucket::Other => 11,
     }
 }
 
-/// Computes the Amdahl phase breakdown and theoretical `"0.0s"` speedup ceiling per bucket.
+struct BucketAccum {
+    bucket: PhaseBucket,
+    duration_ms: u64,
+    step_count: u32,
+    cpu_core_seconds: f64,
+    peak_mem_used_mib: u64,
+    peak_mem_delta_mib: i64,
+    disk_space_delta_mib: i64,
+    disk_read_mib: f64,
+    disk_write_mib: f64,
+    net_rx_mib: f64,
+    net_tx_mib: f64,
+}
+
+/// Computes the Amdahl phase breakdown, stage resource footprint, and `"0.0s"` speedup ceiling.
 #[must_use]
 pub fn compute_amdahl(steps: &[StepSummary], job_duration_ms: u64) -> AmdahlSummary {
-    let mut totals: BTreeMap<u8, (PhaseBucket, u64, u32)> = BTreeMap::new();
+    let mut totals: BTreeMap<u8, BucketAccum> = BTreeMap::new();
     let mut step_sum = 0u64;
 
     for step in steps {
+        if step.skipped {
+            continue;
+        }
         step_sum = step_sum.saturating_add(step.duration_ms);
         let entry = totals
             .entry(bucket_order_key(step.bucket))
-            .or_insert((step.bucket, 0, 0));
-        entry.1 = entry.1.saturating_add(step.duration_ms);
-        entry.2 = entry.2.saturating_add(1);
+            .or_insert(BucketAccum {
+                bucket: step.bucket,
+                duration_ms: 0,
+                step_count: 0,
+                cpu_core_seconds: 0.0,
+                peak_mem_used_mib: 0,
+                peak_mem_delta_mib: 0,
+                disk_space_delta_mib: 0,
+                disk_read_mib: 0.0,
+                disk_write_mib: 0.0,
+                net_rx_mib: 0.0,
+                net_tx_mib: 0.0,
+            });
+        entry.duration_ms = entry.duration_ms.saturating_add(step.duration_ms);
+        entry.step_count = entry.step_count.saturating_add(1);
+        entry.cpu_core_seconds += step.cpu_core_seconds;
+        entry.peak_mem_used_mib = entry.peak_mem_used_mib.max(step.peak_mem_used_mib);
+        entry.peak_mem_delta_mib = entry.peak_mem_delta_mib.max(step.peak_mem_delta_mib);
+        entry.disk_space_delta_mib = entry
+            .disk_space_delta_mib
+            .saturating_add(step.disk_space_delta_mib);
+        entry.disk_read_mib += step.disk_read_mib;
+        entry.disk_write_mib += step.disk_write_mib;
+        entry.net_rx_mib += step.net_rx_mib;
+        entry.net_tx_mib += step.net_tx_mib;
     }
 
     let total_wall_ms = job_duration_ms.max(step_sum);
     let mut buckets: Vec<AmdahlBucket> = totals
         .into_values()
-        .map(|(bucket, duration_ms, step_count)| {
+        .map(|acc| {
             let fraction = if total_wall_ms > 0 {
-                (duration_ms as f64 / total_wall_ms as f64).clamp(0.0, 1.0)
+                (acc.duration_ms as f64 / total_wall_ms as f64).clamp(0.0, 1.0)
             } else {
                 0.0
             };
@@ -334,13 +399,27 @@ pub fn compute_amdahl(steps: &[StepSummary], job_duration_ms: u64) -> AmdahlSumm
             } else {
                 None
             };
+            let avg_active_cores = if acc.duration_ms > 0 {
+                round2(acc.cpu_core_seconds / (acc.duration_ms as f64 / 1000.0))
+            } else {
+                0.0
+            };
             AmdahlBucket {
-                bucket,
-                label: bucket_display_label(bucket).to_string(),
-                duration_ms,
+                bucket: acc.bucket,
+                label: bucket_display_label(acc.bucket).to_string(),
+                duration_ms: acc.duration_ms,
                 fraction: round4(fraction),
                 zero_ceiling_speedup,
-                step_count,
+                step_count: acc.step_count,
+                avg_active_cores,
+                cpu_core_seconds: round2(acc.cpu_core_seconds),
+                peak_mem_used_mib: acc.peak_mem_used_mib,
+                peak_mem_delta_mib: acc.peak_mem_delta_mib,
+                disk_space_delta_mib: acc.disk_space_delta_mib,
+                disk_read_mib: round2(acc.disk_read_mib),
+                disk_write_mib: round2(acc.disk_write_mib),
+                net_rx_mib: round2(acc.net_rx_mib),
+                net_tx_mib: round2(acc.net_tx_mib),
             }
         })
         .collect();

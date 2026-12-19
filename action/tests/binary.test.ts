@@ -223,4 +223,52 @@ describe("binary downloader & verification", () => {
       fs.rmSync(cacheDir, { recursive: true, force: true });
     }
   });
+
+  it("streams large .zst payloads across many backpressure drains without MaxListenersExceededWarning", async () => {
+    // Generate ~2 MiB pseudo-random buffer so zstd output exceeds Node pipe highWaterMark (64 KiB) many times.
+    const raw = crypto.randomBytes(2 * 1024 * 1024);
+    const zst = execFileSync("zstd", ["-1", "--stdout"], {
+      input: raw,
+      maxBuffer: 8 * 1024 * 1024,
+    });
+    const rawHash = sha256(raw);
+    const warnings: string[] = [];
+    const onWarning = (w: Error) => warnings.push(`${w.name}: ${w.message}`);
+    process.on("warning", onWarning);
+
+    const srv = await startServer((req, res) => {
+      if (req.url?.endsWith(".zst")) {
+        res.writeHead(200, { "x-warmstash-sha256": rawHash });
+        const chunkSize = 16 * 1024;
+        for (let off = 0; off < zst.length; off += chunkSize) {
+          res.write(zst.subarray(off, Math.min(off + chunkSize, zst.length)));
+        }
+        res.end();
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    const cacheDir = makeTempDir("xray-bin-drain-");
+    try {
+      const bin = await locateOrInstallXray({
+        version: "v0.2.0",
+        binaryCdnUrl: srv.url,
+        githubReleasesBaseUrl: null,
+        toolCacheDir: cacheDir,
+        skipLocalDiscovery: true,
+        platform: "linux",
+        arch: process.arch === "arm64" ? "arm64" : "x64",
+      });
+      assert.equal(fs.statSync(bin).size, raw.length);
+      assert.deepEqual(
+        warnings.filter((w) => w.includes("MaxListenersExceededWarning")),
+        [],
+      );
+    } finally {
+      process.off("warning", onWarning);
+      await srv.close();
+      fs.rmSync(cacheDir, { recursive: true, force: true });
+    }
+  });
 });

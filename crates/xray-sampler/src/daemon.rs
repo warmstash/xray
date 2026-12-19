@@ -49,6 +49,21 @@ impl Drop for PidFileGuard {
     }
 }
 
+struct MountTracker {
+    workspace_mount: Option<String>,
+    mnt_mount: Option<String>,
+    min_avail: HashMap<String, u64>,
+    end_avail: HashMap<String, u64>,
+}
+
+impl MountTracker {
+    fn record(&mut self, path: &str, avail_mib: u64) {
+        let entry = self.min_avail.entry(path.to_string()).or_insert(avail_mib);
+        *entry = (*entry).min(avail_mib);
+        self.end_avail.insert(path.to_string(), avail_mib);
+    }
+}
+
 struct SystemBaseline {
     taken_at: Instant,
     cpu: CpuStatSnapshot,
@@ -89,18 +104,52 @@ pub fn run_sampler_daemon(config: &DaemonConfig) -> Result<SamplerRunOutput, Sam
     let max_duration = config.max_duration_ms.map(Duration::from_millis);
 
     let whole_devs = read_allowed_whole_block_devs();
+    let root_dev_id = config
+        .init_state
+        .storage
+        .mounts
+        .iter()
+        .find(|m| m.path == "/")
+        .map(|m| m.dev_id);
+    let workspace_mount = config
+        .init_state
+        .storage
+        .workspace_mount_path
+        .as_deref()
+        .filter(|p| *p != "/")
+        .and_then(|wp| {
+            let dev = config
+                .init_state
+                .storage
+                .mounts
+                .iter()
+                .find(|m| m.path == wp)
+                .map(|m| m.dev_id);
+            if dev.is_some() && dev != root_dev_id {
+                Some(wp.to_string())
+            } else {
+                None
+            }
+        });
+    let mnt_mount = config
+        .init_state
+        .storage
+        .mounts
+        .iter()
+        .find(|m| m.path == "/mnt" && Some(m.dev_id) != root_dev_id)
+        .map(|m| m.path.clone());
     let started_at_ms = utc_now_ms();
     let start_instant = Instant::now();
     let mut warnings = Vec::new();
 
-    let mut min_mount_avail: HashMap<String, u64> = config
+    let min_mount_avail: HashMap<String, u64> = config
         .init_state
         .storage
         .mounts
         .iter()
         .map(|m| (m.path.clone(), m.start_avail_mib))
         .collect();
-    let mut end_mount_avail: HashMap<String, u64> = config
+    let end_mount_avail: HashMap<String, u64> = config
         .init_state
         .storage
         .mounts
@@ -108,6 +157,12 @@ pub fn run_sampler_daemon(config: &DaemonConfig) -> Result<SamplerRunOutput, Sam
         .map(|m| (m.path.clone(), m.start_avail_mib))
         .collect();
 
+    let mut mounts = MountTracker {
+        workspace_mount,
+        mnt_mount,
+        min_avail: min_mount_avail,
+        end_avail: end_mount_avail,
+    };
     let mut baseline = capture_baseline(&whole_devs, start_instant);
     if baseline.psi_cpu.is_none() && baseline.psi_mem.is_none() && baseline.psi_io.is_none() {
         warnings.push("PSI (/proc/pressure/*) unavailable on this kernel".to_string());
@@ -143,14 +198,8 @@ pub fn run_sampler_daemon(config: &DaemonConfig) -> Result<SamplerRunOutput, Sam
         }
 
         if now >= next_sample_at {
-            let (sample, new_base) = take_sample(
-                &baseline,
-                &whole_devs,
-                start_instant,
-                now,
-                &mut min_mount_avail,
-                &mut end_mount_avail,
-            );
+            let (sample, new_base) =
+                take_sample(&baseline, &whole_devs, start_instant, now, &mut mounts);
             baseline = new_base;
             if write_sample_line(&mut writer, &sample).is_ok() {
                 samples_collected = samples_collected.saturating_add(1);
@@ -180,8 +229,7 @@ pub fn run_sampler_daemon(config: &DaemonConfig) -> Result<SamplerRunOutput, Sam
             &whole_devs,
             start_instant,
             end_instant,
-            &mut min_mount_avail,
-            &mut end_mount_avail,
+            &mut mounts,
         );
         if write_sample_line(&mut writer, &sample).is_ok() {
             samples_collected = samples_collected.saturating_add(1);
@@ -196,9 +244,7 @@ pub fn run_sampler_daemon(config: &DaemonConfig) -> Result<SamplerRunOutput, Sam
     // Capture ending free headroom on all tracked mounts.
     for m in &config.init_state.storage.mounts {
         if let Some((_, _, avail_mib)) = stat_mount_space(Path::new(&m.path)) {
-            let min_entry = min_mount_avail.entry(m.path.clone()).or_insert(avail_mib);
-            *min_entry = (*min_entry).min(avail_mib);
-            end_mount_avail.insert(m.path.clone(), avail_mib);
+            mounts.record(&m.path, avail_mib);
         }
     }
 
@@ -221,11 +267,13 @@ pub fn run_sampler_daemon(config: &DaemonConfig) -> Result<SamplerRunOutput, Sam
         .iter()
         .map(|m| MountAvailEnd {
             path: m.path.clone(),
-            min_avail_mib: min_mount_avail
+            min_avail_mib: mounts
+                .min_avail
                 .get(&m.path)
                 .copied()
                 .unwrap_or(m.start_avail_mib),
-            end_avail_mib: end_mount_avail
+            end_avail_mib: mounts
+                .end_avail
                 .get(&m.path)
                 .copied()
                 .unwrap_or(m.start_avail_mib),
@@ -293,8 +341,7 @@ fn take_sample(
     whole_devs: &std::collections::HashSet<String>,
     start_instant: Instant,
     now: Instant,
-    min_mount_avail: &mut HashMap<String, u64>,
-    end_mount_avail: &mut HashMap<String, u64>,
+    mounts: &mut MountTracker,
 ) -> (Sample1Hz, SystemBaseline) {
     let curr = capture_baseline(whole_devs, now);
     let interval_ms = now.duration_since(prev.taken_at).as_millis() as u64;
@@ -346,11 +393,23 @@ fn take_sample(
     let net_delta = compute_net_delta(&prev.net, &curr.net, interval_ms);
 
     let root_avail_mib = stat_mount_space(Path::new("/")).map_or(0, |(_, _, avail)| avail);
-    let min_root = min_mount_avail
-        .entry("/".to_string())
-        .or_insert(root_avail_mib);
-    *min_root = (*min_root).min(root_avail_mib);
-    end_mount_avail.insert("/".to_string(), root_avail_mib);
+    mounts.record("/", root_avail_mib);
+
+    let wp_path = mounts.workspace_mount.clone();
+    let workspace_avail_mib = wp_path.as_deref().and_then(|wp| {
+        let avail = stat_mount_space(Path::new(wp)).map(|(_, _, a)| a)?;
+        mounts.record(wp, avail);
+        Some(avail)
+    });
+    let mp_path = mounts.mnt_mount.clone();
+    let mnt_avail_mib = mp_path.as_deref().and_then(|mp| {
+        if wp_path.as_deref() == Some(mp) {
+            return workspace_avail_mib;
+        }
+        let avail = stat_mount_space(Path::new(mp)).map(|(_, _, a)| a)?;
+        mounts.record(mp, avail);
+        Some(avail)
+    });
 
     let sample = Sample1Hz {
         t_ms,
@@ -378,6 +437,8 @@ fn take_sample(
         net_rx_kib_s: net_delta.rx_kib_s,
         net_tx_kib_s: net_delta.tx_kib_s,
         root_avail_mib,
+        workspace_avail_mib,
+        mnt_avail_mib,
     };
 
     (sample, curr)

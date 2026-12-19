@@ -233,6 +233,38 @@ interface StreamResult {
   sourceUrl: string;
 }
 
+function waitForDrain(
+  stream: NodeJS.WritableStream,
+  allowClose: boolean,
+): Promise<void> {
+  return new Promise<void>((resolve, reject) => {
+    const cleanup = () => {
+      stream.off("drain", onDrain);
+      stream.off("error", onError);
+      if (allowClose) {
+        stream.off("close", onClose);
+      }
+    };
+    const onDrain = () => {
+      cleanup();
+      resolve();
+    };
+    const onClose = () => {
+      cleanup();
+      resolve();
+    };
+    const onError = (err: Error) => {
+      cleanup();
+      reject(err);
+    };
+    stream.on("drain", onDrain);
+    stream.on("error", onError);
+    if (allowClose) {
+      stream.on("close", onClose);
+    }
+  });
+}
+
 async function streamPlainToFile(
   resp: http.IncomingMessage,
   sourceUrl: string,
@@ -257,10 +289,7 @@ async function streamPlainToFile(
       }
       hash.update(buf);
       if (!out.write(buf)) {
-        await new Promise<void>((resolve, reject) => {
-          out.once("drain", resolve);
-          out.once("error", reject);
-        });
+        await waitForDrain(out, false);
       }
     }
     if (!resp.complete) {
@@ -326,10 +355,7 @@ async function streamZstToFile(
       }
       decompressedHash.update(buf);
       if (!out.write(buf)) {
-        await new Promise<void>((resolve, reject) => {
-          out.once("drain", resolve);
-          out.once("error", reject);
-        });
+        await waitForDrain(out, false);
       }
     }
     await new Promise<void>((resolve, reject) => {
@@ -348,11 +374,7 @@ async function streamZstToFile(
         const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
         compressedHash.update(buf);
         if (!child.stdin.write(buf)) {
-          await new Promise<void>((resolve, reject) => {
-            child.stdin.once("drain", resolve);
-            child.stdin.once("close", resolve);
-            child.stdin.once("error", reject);
-          });
+          await waitForDrain(child.stdin, true);
         }
       }
       if (!resp.complete) {

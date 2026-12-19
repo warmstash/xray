@@ -1,4 +1,6 @@
-//! Eight deterministic single-job diagnostic rules (`XRAY-001` through `XRAY-008`).
+//! Deterministic single-job diagnostic rules (`XRAY-001` through `XRAY-013`).
+
+use std::fmt::Write;
 
 use serde_json::{json, Map};
 use xray_protocol::{DiskTransport, Finding, FindingSeverity, PhaseBucket, XrayReport};
@@ -37,6 +39,21 @@ pub fn evaluate_findings(report: &XrayReport) -> Vec<Finding> {
         findings.push(f);
     }
     if let Some(f) = rule_008_storage_and_kernel(report, interval_s) {
+        findings.push(f);
+    }
+    if let Some(f) = rule_009_cpu_steal(report) {
+        findings.push(f);
+    }
+    if let Some(f) = rule_010_swap_thrashing(report) {
+        findings.push(f);
+    }
+    if let Some(f) = rule_011_unused_ephemeral_mnt(report, interval_s) {
+        findings.push(f);
+    }
+    if let Some(f) = rule_012_runner_rightsizing(report, total_wall_ms) {
+        findings.push(f);
+    }
+    if let Some(f) = rule_013_heavy_cache_save(report) {
         findings.push(f);
     }
 
@@ -174,41 +191,61 @@ fn rule_002_amdahl_os_toolchain(report: &XrayReport, total_wall_ms: u64) -> Opti
     })
 }
 
+fn is_cache_bucket(b: PhaseBucket) -> bool {
+    matches!(
+        b,
+        PhaseBucket::CacheRestore | PhaseBucket::CacheSave | PhaseBucket::CacheLifecycle
+    )
+}
+
 fn rule_003_cache_ceiling_honesty(report: &XrayReport, total_wall_ms: u64) -> Option<Finding> {
     if total_wall_ms < 60_000 {
         return None;
     }
     let amdahl = report.amdahl.as_ref()?;
-    let cache = amdahl
-        .buckets
-        .iter()
-        .find(|b| b.bucket == PhaseBucket::CacheLifecycle)?;
-    if cache.step_count == 0 || cache.duration_ms > 15_000 || cache.fraction > 0.10 {
+    let mut cache_ms = 0u64;
+    let mut cache_steps = 0u32;
+    let mut restore_ms = 0u64;
+    let mut save_ms = 0u64;
+    for b in &amdahl.buckets {
+        if is_cache_bucket(b.bucket) {
+            cache_ms = cache_ms.saturating_add(b.duration_ms);
+            cache_steps = cache_steps.saturating_add(b.step_count);
+            if b.bucket == PhaseBucket::CacheRestore {
+                restore_ms = restore_ms.saturating_add(b.duration_ms);
+            } else if b.bucket == PhaseBucket::CacheSave {
+                save_ms = save_ms.saturating_add(b.duration_ms);
+            }
+        }
+    }
+    let cache_fraction = (cache_ms as f64 / total_wall_ms as f64).clamp(0.0, 1.0);
+    if cache_steps == 0 || cache_ms > 15_000 || cache_fraction > 0.10 {
         return None;
     }
     let top_other = amdahl
         .buckets
         .iter()
         .find(|b| {
-            !matches!(
-                b.bucket,
-                PhaseBucket::CacheLifecycle | PhaseBucket::Setup | PhaseBucket::PostCleanup
-            )
+            !is_cache_bucket(b.bucket)
+                && !matches!(b.bucket, PhaseBucket::Setup | PhaseBucket::PostCleanup)
         })
-        .or_else(|| {
-            amdahl
-                .buckets
-                .iter()
-                .find(|b| b.bucket != PhaseBucket::CacheLifecycle)
-        });
+        .or_else(|| amdahl.buckets.iter().find(|b| !is_cache_bucket(b.bucket)));
 
-    let secs = cache.duration_ms as f64 / 1000.0;
-    let pct = cache.fraction * 100.0;
-    let ceiling = cache.zero_ceiling_speedup.unwrap_or(1.0);
+    let secs = cache_ms as f64 / 1000.0;
+    let pct = cache_fraction * 100.0;
+    let ceiling = if cache_fraction < 0.999 {
+        round2(1.0 / (1.0 - cache_fraction))
+    } else {
+        1.0
+    };
     let mut evidence = Map::new();
-    evidence.insert("cache_duration_ms".to_string(), json!(cache.duration_ms));
-    evidence.insert("cache_fraction".to_string(), json!(cache.fraction));
+    evidence.insert("cache_duration_ms".to_string(), json!(cache_ms));
+    evidence.insert("cache_fraction".to_string(), json!(round2(cache_fraction)));
     evidence.insert("zero_ceiling_speedup".to_string(), json!(ceiling));
+    if restore_ms > 0 || save_ms > 0 {
+        evidence.insert("cache_restore_ms".to_string(), json!(restore_ms));
+        evidence.insert("cache_save_ms".to_string(), json!(save_ms));
+    }
 
     let focus = top_other.map_or_else(
         || "non-cache steps".to_string(),
@@ -223,13 +260,22 @@ fn rule_003_cache_ceiling_honesty(report: &XrayReport, total_wall_ms: u64) -> Op
             )
         },
     );
+    let split = if restore_ms > 0 && save_ms > 0 {
+        format!(
+            " ({:.1}s restore / {:.1}s save)",
+            restore_ms as f64 / 1000.0,
+            save_ms as f64 / 1000.0
+        )
+    } else {
+        String::new()
+    };
 
     Some(Finding {
         id: "XRAY-003".to_string(),
         severity: FindingSeverity::Info,
         title: "Cache lifecycle is no longer the job bottleneck".to_string(),
         summary: format!(
-            "Cache Lifecycle is only {secs:.1}s ({pct:.1}% of wall time; 0.0s ceiling is {ceiling:.2}x)."
+            "Cache Lifecycle is only {secs:.1}s{split} ({pct:.1}% of wall time; 0.0s ceiling is {ceiling:.2}x)."
         ),
         evidence,
         recommendation: format!(
@@ -329,7 +375,12 @@ fn rule_006_uncached_tool_output(report: &XrayReport) -> Vec<Finding> {
     let cache_rx_mib: f64 = report
         .steps
         .iter()
-        .filter(|s| s.bucket == PhaseBucket::CacheLifecycle)
+        .filter(|s| {
+            matches!(
+                s.bucket,
+                PhaseBucket::CacheRestore | PhaseBucket::CacheLifecycle
+            )
+        })
         .map(|s| s.net_rx_mib)
         .sum();
     if cache_rx_mib >= 5.0 {
@@ -539,6 +590,280 @@ fn rule_008_storage_and_kernel(report: &XrayReport, interval_s: f64) -> Option<F
         summary: notes.join("; "),
         evidence,
         recommendation: recs.join(" "),
+    })
+}
+
+fn rule_009_cpu_steal(report: &XrayReport) -> Option<Finding> {
+    if report.samples.is_empty() {
+        return None;
+    }
+    let avg_steal =
+        report.samples.iter().map(|s| s.cpu_steal_pct).sum::<f64>() / report.samples.len() as f64;
+    let worst_step = report
+        .steps
+        .iter()
+        .filter(|s| !s.skipped && s.duration_ms >= 10_000 && s.cpu_steal_pct >= 10.0)
+        .max_by(|a, b| a.cpu_steal_pct.total_cmp(&b.cpu_steal_pct));
+
+    if worst_step.is_none() && avg_steal < 5.0 {
+        return None;
+    }
+    let mut evidence = Map::new();
+    evidence.insert("job_avg_steal_pct".to_string(), json!(round2(avg_steal)));
+    let summary = if let Some(s) = worst_step {
+        evidence.insert("worst_step".to_string(), json!(s.name));
+        evidence.insert(
+            "worst_step_steal_pct".to_string(),
+            json!(round2(s.cpu_steal_pct)),
+        );
+        format!(
+            "Hypervisor CPU steal hit {:.1}% on `{}` (job avg {:.1}%).",
+            s.cpu_steal_pct, s.name, avg_steal
+        )
+    } else {
+        format!("Hypervisor CPU steal averaged {avg_steal:.1}% across this job.")
+    };
+    Some(Finding {
+        id: "XRAY-009".to_string(),
+        severity: FindingSeverity::Warning,
+        title: "Noisy neighbor / CPU steal contention detected".to_string(),
+        summary,
+        evidence,
+        recommendation:
+            "Re-run or compare on a clean runner before attributing timing regressions to code changes."
+                .to_string(),
+    })
+}
+
+fn rule_010_swap_thrashing(report: &XrayReport) -> Option<Finding> {
+    let peak_swap = report
+        .samples
+        .iter()
+        .map(|s| s.swap_used_mib)
+        .max()
+        .unwrap_or(0);
+    if peak_swap < 256 {
+        return None;
+    }
+    let worst_step = report
+        .steps
+        .iter()
+        .filter(|s| !s.skipped)
+        .max_by_key(|s| s.peak_swap_used_mib);
+    let top_tool = report.tool_rollups.iter().max_by_key(|t| t.peak_rss_mib);
+    let mut evidence = Map::new();
+    evidence.insert("peak_swap_used_mib".to_string(), json!(peak_swap));
+    let mut context = String::new();
+    if let Some(s) = worst_step {
+        evidence.insert("worst_step".to_string(), json!(s.name));
+        let _ = write!(context, " during `{}`", s.name);
+    }
+    if let Some(t) = top_tool {
+        evidence.insert("top_rss_tool".to_string(), json!(t.comm));
+        evidence.insert("top_rss_mib".to_string(), json!(t.peak_rss_mib));
+        let _ = write!(
+            context,
+            " (top tool `{}` at {} MiB RSS)",
+            t.comm, t.peak_rss_mib
+        );
+    }
+    Some(Finding {
+        id: "XRAY-010".to_string(),
+        severity: FindingSeverity::Warning,
+        title: "Swap thrashing detected during job".to_string(),
+        summary: format!("Peak swap usage reached {peak_swap} MiB{context}."),
+        evidence,
+        recommendation:
+            "Lower build/test concurrency or move to a higher-memory runner tier to avoid swap stalls and OOM kills."
+                .to_string(),
+    })
+}
+
+fn rule_011_unused_ephemeral_mnt(report: &XrayReport, interval_s: f64) -> Option<Finding> {
+    let ws_dev = report.storage.workspace_dev_id;
+    let ws_mount = report
+        .storage
+        .workspace_mount_path
+        .as_deref()
+        .unwrap_or("/");
+    let root_scsi = report
+        .storage
+        .mounts
+        .iter()
+        .any(|m| m.path == ws_mount && m.transport == DiskTransport::ScsiOrVirtual);
+    if !root_scsi {
+        return None;
+    }
+    let mnt = report
+        .storage
+        .mounts
+        .iter()
+        .find(|m| m.path == "/mnt" && Some(m.dev_id) != ws_dev)?;
+    let mnt_used_delta = mnt.start_avail_mib.saturating_sub(mnt.min_avail_mib);
+    if mnt.min_avail_mib < 20_480 || mnt_used_delta >= 2_048 {
+        return None;
+    }
+    let total_writes_mib: f64 = report
+        .samples
+        .iter()
+        .map(|s| s.disk_write_kib_s as f64 * interval_s / 1024.0)
+        .sum();
+    let root_min_avail = report
+        .storage
+        .mounts
+        .iter()
+        .find(|m| m.path == ws_mount)
+        .map(|m| m.min_avail_mib);
+    if total_writes_mib < 2_048.0 && root_min_avail.is_none_or(|v| v >= 10_240) {
+        return None;
+    }
+    let mut evidence = Map::new();
+    evidence.insert("mnt_min_avail_mib".to_string(), json!(mnt.min_avail_mib));
+    evidence.insert("mnt_used_delta_mib".to_string(), json!(mnt_used_delta));
+    evidence.insert(
+        "disk_write_mib".to_string(),
+        json!(round2(total_writes_mib)),
+    );
+    Some(Finding {
+        id: "XRAY-011".to_string(),
+        severity: FindingSeverity::Tip,
+        title: "Unused ephemeral scratch disk available at /mnt".to_string(),
+        summary: format!(
+            "Workspace on `{ws_mount}` saw {total_writes_mib:.0} MiB writes ({} MiB min free) while separate `/mnt` kept {} MiB free.",
+            root_min_avail.unwrap_or(0),
+            mnt.min_avail_mib,
+        ),
+        evidence,
+        recommendation:
+            "Point build outputs, `TMPDIR`, or tool caches at `/mnt` for extra headroom and often faster ephemeral I/O."
+                .to_string(),
+    })
+}
+
+fn rule_012_runner_rightsizing(report: &XrayReport, total_wall_ms: u64) -> Option<Finding> {
+    if total_wall_ms < 30_000 || report.samples.is_empty() || report.hardware.logical_cpus == 0 {
+        return None;
+    }
+    let cpus = f64::from(report.hardware.logical_cpus);
+    let (avg_active, p95_active) = weighted_cpu_stats(report);
+    let cpu_peak_pct = (p95_active / cpus * 100.0).clamp(0.0, 100.0);
+    let peak_mem_mib = report
+        .samples
+        .iter()
+        .map(|s| s.mem_used_mib)
+        .max()
+        .unwrap_or(0);
+    let ram_pct = if report.hardware.mem_total_mib > 0 {
+        (peak_mem_mib as f64 / report.hardware.mem_total_mib as f64 * 100.0).clamp(0.0, 100.0)
+    } else {
+        0.0
+    };
+    let disk_pct = report
+        .storage
+        .mounts
+        .iter()
+        .find(|m| m.path == "/" && m.total_mib > 0)
+        .map_or(0.0, |m| {
+            (m.total_mib.saturating_sub(m.min_avail_mib) as f64 / m.total_mib as f64 * 100.0)
+                .clamp(0.0, 100.0)
+        });
+
+    let sat_work_ms: u64 = report
+        .steps
+        .iter()
+        .filter(|s| {
+            !s.skipped
+                && matches!(s.bucket, PhaseBucket::Build | PhaseBucket::Test)
+                && s.avg_active_cores >= cpus * 0.80
+        })
+        .fold(0u64, |acc, s| acc.saturating_add(s.duration_ms));
+
+    let mut evidence = Map::new();
+    evidence.insert("cpu_p95_pct".to_string(), json!(round2(cpu_peak_pct)));
+    evidence.insert("avg_active_cores".to_string(), json!(round2(avg_active)));
+    evidence.insert("ram_peak_pct".to_string(), json!(round2(ram_pct)));
+    evidence.insert("disk_peak_pct".to_string(), json!(round2(disk_pct)));
+
+    if sat_work_ms >= 90_000 {
+        let sat_frac = (sat_work_ms as f64 / total_wall_ms as f64).clamp(0.0, 1.0);
+        let est_save_pct = (sat_frac * 0.50 * 100.0).round();
+        let next_cpus = report.hardware.logical_cpus.saturating_mul(2);
+        evidence.insert("saturated_work_ms".to_string(), json!(sat_work_ms));
+        evidence.insert("est_2x_scale_savings_pct".to_string(), json!(est_save_pct));
+        return Some(Finding {
+            id: "XRAY-012".to_string(),
+            severity: FindingSeverity::Tip,
+            title: "CPU-saturated build/test could benefit from larger runner".to_string(),
+            summary: format!(
+                "Peak utilization: {cpu_peak_pct:.0}% CPU (p95 {p95_active:.2}/{cpus:.0}) · {ram_pct:.0}% RAM · {disk_pct:.0}% Disk; {:.1}s ran at >=80% core saturation.",
+                sat_work_ms as f64 / 1000.0,
+            ),
+            evidence,
+            recommendation: format!(
+                "A {next_cpus}-vCPU runner could reduce total wall-clock by roughly ~{est_save_pct:.0}% (Amdahl upper bound assuming 2x scaling on saturated steps)."
+            ),
+        });
+    }
+
+    // Avoid overlapping with XRAY-001 on idle 4+ vCPU single-core jobs.
+    if report.hardware.logical_cpus >= 4 && avg_active <= 1.6 && p95_active <= 2.2 {
+        return None;
+    }
+
+    Some(Finding {
+        id: "XRAY-012".to_string(),
+        severity: FindingSeverity::Info,
+        title: "Runner utilization balance summary".to_string(),
+        summary: format!(
+            "Peak utilization vs runner capacity: {cpu_peak_pct:.0}% CPU (avg {avg_active:.2} / p95 {p95_active:.2} of {cpus:.0}) · {ram_pct:.0}% RAM · {disk_pct:.0}% Disk."
+        ),
+        evidence,
+        recommendation:
+            "Runner sizing appears balanced for the observed peak CPU, memory, and disk footprint."
+                .to_string(),
+    })
+}
+
+fn rule_013_heavy_cache_save(report: &XrayReport) -> Option<Finding> {
+    let amdahl = report.amdahl.as_ref()?;
+    let save = amdahl
+        .buckets
+        .iter()
+        .find(|b| b.bucket == PhaseBucket::CacheSave)?;
+    if save.duration_ms < 20_000 {
+        return None;
+    }
+    let restore_ms = amdahl
+        .buckets
+        .iter()
+        .find(|b| b.bucket == PhaseBucket::CacheRestore)
+        .map_or(0, |b| b.duration_ms);
+    let large_upload = save.net_tx_mib >= 512.0;
+    let slower_than_restore = restore_ms > 0 && save.duration_ms >= restore_ms.saturating_mul(2);
+    if !large_upload && !slower_than_restore {
+        return None;
+    }
+    let mut evidence = Map::new();
+    evidence.insert("cache_save_ms".to_string(), json!(save.duration_ms));
+    evidence.insert(
+        "cache_save_tx_mib".to_string(),
+        json!(round2(save.net_tx_mib)),
+    );
+    evidence.insert("cache_restore_ms".to_string(), json!(restore_ms));
+    Some(Finding {
+        id: "XRAY-013".to_string(),
+        severity: FindingSeverity::Warning,
+        title: "Slow or heavy cache save overhead".to_string(),
+        summary: format!(
+            "Cache Save took {:.1}s ({:.0} MiB TX) vs {:.1}s Cache Restore.",
+            save.duration_ms as f64 / 1000.0,
+            save.net_tx_mib,
+            restore_ms as f64 / 1000.0,
+        ),
+        evidence,
+        recommendation:
+            "Prune transient/rebuildable files from cached paths or tighten cache keys so saves do not upload large cold blobs."
+                .to_string(),
     })
 }
 

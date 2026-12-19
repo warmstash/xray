@@ -99,6 +99,13 @@ pub struct ApiStepsInput {
     pub steps: Vec<ApiStepRecord>,
 }
 
+/// Optional intra-step marker written by `xray mark <LABEL>` to split monolithic `run:` steps.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StageMarker {
+    pub ts_ms: u64,
+    pub name: String,
+}
+
 /// Optional run-context metadata supplied via `--context-json` to `xray report`.
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RunContextInput {
@@ -251,6 +258,8 @@ mod tests {
                 net_rx_kib_s: 8120,
                 net_tx_kib_s: 410,
                 root_avail_mib: 57_980,
+                workspace_avail_mib: None,
+                mnt_avail_mib: None,
             }],
             steps: vec![StepSummary {
                 index: 4,
@@ -265,12 +274,15 @@ mod tests {
                 sample_count: 55,
                 avg_active_cores: 1.08,
                 p95_active_cores: 1.22,
+                cpu_core_seconds: 59.72,
                 max_single_core_pct: 99.4,
                 cpu_user_pct: 25.1,
                 cpu_sys_pct: 1.9,
                 cpu_iowait_pct: 0.4,
                 cpu_steal_pct: 0.0,
+                start_mem_used_mib: 3100,
                 peak_mem_used_mib: 4210,
+                peak_mem_delta_mib: 1110,
                 min_mem_avail_mib: 11_774,
                 peak_swap_used_mib: 0,
                 psi_cpu_some_avg_pct: Some(0.4),
@@ -281,10 +293,15 @@ mod tests {
                 disk_read_mib: 42.3,
                 disk_write_mib: 11.8,
                 disk_io_util_avg_pct: 1.2,
+                disk_space_delta_mib: 120,
+                peak_disk_space_delta_mib: 150,
+                min_root_avail_mib: Some(57_830),
                 net_rx_mib: 0.4,
                 net_tx_mib: 0.2,
                 bottleneck_badge: BottleneckBadge::SingleCoreBound,
                 observed_commands: vec!["pnpm exec tsc".to_string()],
+                is_substage: false,
+                skipped: false,
             }],
             process_spans: vec![ProcessSpan {
                 step_index: Some(4),
@@ -336,8 +353,19 @@ mod tests {
                     fraction: 0.2188,
                     zero_ceiling_speedup: Some(1.28),
                     step_count: 1,
+                    avg_active_cores: 1.08,
+                    cpu_core_seconds: 59.72,
+                    peak_mem_used_mib: 4210,
+                    peak_mem_delta_mib: 1110,
+                    disk_space_delta_mib: 120,
+                    disk_read_mib: 42.3,
+                    disk_write_mib: 11.8,
+                    net_rx_mib: 0.4,
+                    net_tx_mib: 0.2,
                 }],
             }),
+            tool_rollups: Vec::new(),
+            failure_autopsy: None,
             findings: vec![Finding {
                 id: "XRAY-001".to_string(),
                 severity: FindingSeverity::Warning,
@@ -412,6 +440,8 @@ mod tests {
         assert_eq!(report.steps, []);
         assert_eq!(report.findings, []);
         assert!(report.hardware.region_hint.is_none());
+        assert_eq!(report.tool_rollups, []);
+        assert!(report.failure_autopsy.is_none());
         assert_eq!(
             report.run_context.step_name_source,
             StepNameSource::RunnerWorker

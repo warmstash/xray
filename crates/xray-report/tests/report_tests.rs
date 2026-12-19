@@ -12,13 +12,14 @@ use xray_protocol::{
     FindingSeverity, GitForensics, HardwareFingerprint, InitState, MountAvailEnd, MountInfo,
     MtimeForensics, PhaseBucket, ProcessSpan, RunContextInput, Sample1Hz, SamplerRunOutput,
     StepNameSource, StepSummary, StepWindow, StepWindowKind, StorageTopology, TelemetryLevel,
-    WorkspaceForensics, SCHEMA_VERSION,
+    ToolRollup, WorkspaceForensics, SCHEMA_VERSION,
 };
 use xray_report::{
     align_and_rollup_steps, build_report, classify_bottleneck_badge, classify_step_bucket,
-    compute_amdahl, evaluate_findings, lookup_sku_info, parse_rfc3339_utc_ms,
-    reconcile_forensics_with_steps, render_markdown_summary, run_workspace_forensics,
-    AlignStepsInput, BuildReportInput,
+    compute_amdahl, compute_failure_autopsy, diff_reports, evaluate_findings, lookup_sku_info,
+    parse_markers_text, parse_rfc3339_utc_ms, reconcile_forensics_with_steps,
+    reconcile_spans_and_build_tool_rollups, render_diff_markdown, render_html_report,
+    render_markdown_summary, run_workspace_forensics, AlignStepsInput, BuildReportInput,
 };
 
 fn base_hw(logical_cpus: u32, mem_total_mib: u64) -> HardwareFingerprint {
@@ -99,6 +100,8 @@ fn make_sample(t_ms: u64, active_cores: f64, mem_used_mib: u64, mem_avail_mib: u
         net_rx_kib_s: 0,
         net_tx_kib_s: 0,
         root_avail_mib: 50_000,
+        workspace_avail_mib: None,
+        mnt_avail_mib: None,
     }
 }
 
@@ -116,12 +119,15 @@ fn make_step(index: usize, name: &str, bucket: PhaseBucket, duration_ms: u64) ->
         sample_count: (duration_ms / 1000).max(1) as u32,
         avg_active_cores: 1.0,
         p95_active_cores: 1.2,
+        cpu_core_seconds: duration_ms as f64 / 1000.0,
         max_single_core_pct: 95.0,
         cpu_user_pct: 25.0,
         cpu_sys_pct: 2.0,
         cpu_iowait_pct: 0.5,
         cpu_steal_pct: 0.0,
+        start_mem_used_mib: 1500,
         peak_mem_used_mib: 2000,
+        peak_mem_delta_mib: 500,
         min_mem_avail_mib: 14_000,
         peak_swap_used_mib: 0,
         psi_cpu_some_avg_pct: Some(0.4),
@@ -132,10 +138,15 @@ fn make_step(index: usize, name: &str, bucket: PhaseBucket, duration_ms: u64) ->
         disk_read_mib: 10.0,
         disk_write_mib: 10.0,
         disk_io_util_avg_pct: 2.0,
+        disk_space_delta_mib: 0,
+        peak_disk_space_delta_mib: 0,
+        min_root_avail_mib: Some(50_000),
         net_rx_mib: 0.0,
         net_tx_mib: 0.0,
         bottleneck_badge: BottleneckBadge::SingleCoreBound,
         observed_commands: Vec::new(),
+        is_substage: false,
+        skipped: false,
     }
 }
 
@@ -178,6 +189,7 @@ fn empty_report(logical_cpus: u32, mem_total_mib: u64) -> xray_protocol::XrayRep
         samples: Vec::new(),
         forensics: None,
         api_steps: None,
+        markers: Vec::new(),
         context: RunContextInput::default(),
         post_ended_at_utc: Some("2026-12-19T12:01:40.000Z".to_string()),
     })
@@ -207,7 +219,11 @@ fn canonical_bucketing_covers_all_10_buckets_and_precedence() {
     );
     assert_eq!(
         classify_step_bucket("Post Setup ccache cache", None, &[]),
-        PhaseBucket::CacheLifecycle
+        PhaseBucket::CacheSave
+    );
+    assert_eq!(
+        classify_step_bucket("Setup ccache cache", None, &[]),
+        PhaseBucket::CacheRestore
     );
     assert_eq!(
         classify_step_bucket("Install Linux dependencies", None, &[]),
@@ -609,6 +625,7 @@ fn step_alignment_overlays_api_names_and_falls_back() {
         logical_cpus: 4,
         step_windows: &windows,
         api_steps: Some(&api),
+        markers: &[],
         samples: &samples,
     });
     assert_eq!(src, StepNameSource::GithubApi);
@@ -630,6 +647,7 @@ fn step_alignment_overlays_api_names_and_falls_back() {
         logical_cpus: 4,
         step_windows: &windows,
         api_steps: None,
+        markers: &[],
         samples: &samples,
     });
     assert_eq!(rw_src, StepNameSource::RunnerWorker);
@@ -643,6 +661,7 @@ fn step_alignment_overlays_api_names_and_falls_back() {
         logical_cpus: 4,
         step_windows: &[],
         api_steps: None,
+        markers: &[],
         samples: &samples[..5],
     });
     assert_eq!(fb_src, StepNameSource::Fallback);
@@ -839,6 +858,7 @@ fn golden_markdown_snapshot_and_xss_escaping() {
         samples,
         forensics: None,
         api_steps: Some(api_steps),
+        markers: Vec::new(),
         context: RunContextInput {
             runner_image_os: Some("ubuntu24".to_string()),
             runner_image_version: Some("20261215.1.0".to_string()),
@@ -873,4 +893,290 @@ fn golden_markdown_snapshot_and_xss_escaping() {
     assert!(!hostile_md.contains("<script>"));
     assert!(!hostile_md.contains('\x1b'));
     assert!(hostile_md.contains("Evil \\| 'step' &lt;script&gt;alert(1)&lt;/script&gt; RED"));
+}
+
+#[test]
+fn custom_xray_names_markers_storage_deltas_and_tool_rollups() {
+    let base_ms = 1_797_681_600_000u64;
+    let api = ApiStepsInput {
+        job_name: Some("E2E".to_string()),
+        steps: vec![
+            ApiStepRecord {
+                number: 1,
+                name: "Pre WarmStash X-Ray".to_string(),
+                status: Some("completed".to_string()),
+                conclusion: Some("success".to_string()),
+                started_at_ms: Some(base_ms),
+                completed_at_ms: Some(base_ms + 1_000),
+                started_at: None,
+                completed_at: None,
+            },
+            ApiStepRecord {
+                number: 2,
+                name: "WarmStash X-Ray".to_string(),
+                status: Some("completed".to_string()),
+                conclusion: Some("success".to_string()),
+                started_at_ms: Some(base_ms + 1_000),
+                completed_at_ms: Some(base_ms + 1_500),
+                started_at: None,
+                completed_at: None,
+            },
+            ApiStepRecord {
+                number: 3,
+                name: "Monolith job".to_string(),
+                status: Some("completed".to_string()),
+                conclusion: Some("success".to_string()),
+                started_at_ms: Some(base_ms + 2_000),
+                completed_at_ms: Some(base_ms + 12_000),
+                started_at: None,
+                completed_at: None,
+            },
+            ApiStepRecord {
+                number: 4,
+                name: "Post WarmStash X-Ray".to_string(),
+                status: Some("completed".to_string()),
+                conclusion: Some("success".to_string()),
+                started_at_ms: Some(base_ms + 12_000),
+                completed_at_ms: Some(base_ms + 13_000),
+                started_at: None,
+                completed_at: None,
+            },
+        ],
+    };
+    let markers = parse_markers_text(&format!(
+        "{{\"ts_ms\":{},\"name\":\"alloc-build\"}}\n{}\tcleanup\n",
+        base_ms + 4_000,
+        base_ms + 8_000
+    ));
+    assert_eq!(markers.len(), 2);
+
+    let mut samples = Vec::new();
+    for t in 1..=12u64 {
+        let mut s = make_sample(
+            t * 1000,
+            if t <= 8 { 2.0 } else { 0.5 },
+            2000 + t * 50,
+            14_000,
+        );
+        s.root_avail_mib = if t <= 4 {
+            50_000
+        } else if t <= 8 {
+            49_500
+        } else {
+            49_950
+        };
+        samples.push(s);
+    }
+
+    let (_src, steps) = align_and_rollup_steps(&AlignStepsInput {
+        started_at_ms: base_ms,
+        ended_at_ms: base_ms + 13_000,
+        sample_interval_ms: 1000,
+        logical_cpus: 4,
+        step_windows: &[],
+        api_steps: Some(&api),
+        markers: &markers,
+        samples: &samples,
+    });
+    assert!(!steps
+        .iter()
+        .any(|s| s.name.to_ascii_lowercase().contains("x-ray")));
+    let alloc = steps
+        .iter()
+        .find(|s| s.name.contains("alloc-build"))
+        .expect("alloc stage");
+    let clean = steps
+        .iter()
+        .find(|s| s.name.contains("cleanup"))
+        .expect("cleanup stage");
+    assert!(alloc.is_substage && alloc.disk_space_delta_mib >= 400);
+    assert!(clean.is_substage && clean.disk_space_delta_mib <= -400);
+    assert!(alloc.cpu_core_seconds > 5.0);
+
+    let mut spans = vec![
+        ProcessSpan {
+            step_index: Some(0),
+            pid: 1,
+            ppid: 0,
+            start_ms: 4_500,
+            end_ms: 7_500,
+            duration_ms: 3_000,
+            comm: "cc1plus".to_string(),
+            argv_redacted: "cc1plus a.cpp".to_string(),
+            cpu_ms: 2_800,
+            peak_rss_mib: 300,
+            read_mib: 12.0,
+            write_mib: 20.0,
+            truncated: false,
+        },
+        ProcessSpan {
+            step_index: Some(0),
+            pid: 2,
+            ppid: 0,
+            start_ms: 4_600,
+            end_ms: 7_600,
+            duration_ms: 3_000,
+            comm: "cc1plus".to_string(),
+            argv_redacted: "cc1plus b.cpp".to_string(),
+            cpu_ms: 2_500,
+            peak_rss_mib: 450,
+            read_mib: 8.0,
+            write_mib: 15.0,
+            truncated: false,
+        },
+    ];
+    let rollups = reconcile_spans_and_build_tool_rollups(&mut spans, &steps);
+    assert_eq!(spans[0].step_index, Some(alloc.index));
+    assert_eq!(rollups.len(), 1);
+    assert_eq!(rollups[0].invocations, 2);
+    assert_eq!(rollups[0].total_cpu_ms, 5_300);
+    assert_eq!(rollups[0].peak_rss_mib, 450);
+    assert!((rollups[0].total_write_mib - 35.0).abs() < 0.01);
+}
+
+#[test]
+fn failure_autopsy_classifies_oom_disk_hang_and_app_failure() {
+    let mut step = make_step(0, "Ninja build", PhaseBucket::Build, 45_000);
+    step.conclusion = Some("failure".to_string());
+
+    let mut oom_s = make_sample(44_000, 3.0, 15_700, 250);
+    oom_s.psi_mem_full_pct = Some(9.5);
+    assert_eq!(
+        compute_failure_autopsy(&[step.clone()], &[oom_s])
+            .unwrap()
+            .likely_cause,
+        "oom_or_memory_pressure"
+    );
+
+    let mut disk_s = make_sample(44_000, 1.0, 2_000, 14_000);
+    disk_s.root_avail_mib = 128;
+    assert_eq!(
+        compute_failure_autopsy(&[step.clone()], &[disk_s])
+            .unwrap()
+            .likely_cause,
+        "disk_exhaustion"
+    );
+
+    let hang_s = make_sample(44_000, 0.02, 2_000, 14_000);
+    assert_eq!(
+        compute_failure_autopsy(&[step.clone()], &[hang_s])
+            .unwrap()
+            .likely_cause,
+        "hang_or_idle_timeout"
+    );
+
+    let app_s = make_sample(44_000, 2.0, 4_000, 12_000);
+    assert_eq!(
+        compute_failure_autopsy(&[step], &[app_s])
+            .unwrap()
+            .likely_cause,
+        "application_failure"
+    );
+}
+
+#[test]
+fn rules_009_through_013_trigger_and_guard_properly() {
+    // XRAY-009: CPU steal contention.
+    let mut r9 = empty_report(4, 16_000);
+    let mut s9 = make_step(0, "Build", PhaseBucket::Build, 30_000);
+    s9.cpu_steal_pct = 14.0;
+    r9.steps = vec![s9];
+    r9.samples = vec![make_sample(1000, 2.0, 3000, 13_000)];
+    assert!(evaluate_findings(&r9).iter().any(|f| f.id == "XRAY-009"));
+    r9.steps[0].cpu_steal_pct = 1.0;
+    assert!(!evaluate_findings(&r9).iter().any(|f| f.id == "XRAY-009"));
+
+    // XRAY-010: Swap thrashing >= 256 MiB.
+    let mut r10 = empty_report(4, 16_000);
+    r10.samples = vec![make_sample(1000, 2.0, 14_000, 2_000)];
+    r10.steps = vec![make_step(0, "Link", PhaseBucket::Build, 20_000)];
+    r10.tool_rollups = vec![ToolRollup {
+        step_index: Some(0),
+        comm: "ld".to_string(),
+        sample_argv: "ld".to_string(),
+        invocations: 1,
+        total_duration_ms: 10_000,
+        total_cpu_ms: 9_000,
+        peak_rss_mib: 6_000,
+        total_read_mib: 100.0,
+        total_write_mib: 200.0,
+    }];
+    assert!(!evaluate_findings(&r10).iter().any(|f| f.id == "XRAY-010"));
+    r10.samples[0].swap_used_mib = 512;
+    assert!(evaluate_findings(&r10).iter().any(|f| f.id == "XRAY-010"));
+
+    // XRAY-011: Unused ephemeral /mnt scratch disk.
+    let mut r11 = empty_report(4, 16_000);
+    r11.storage.mounts.push(MountInfo {
+        path: "/mnt".to_string(),
+        device: Some("/dev/sdb1".to_string()),
+        parent_block_dev: Some("sdb".to_string()),
+        dev_id: 2065,
+        fs_type: Some("ext4".to_string()),
+        transport: DiskTransport::ScsiOrVirtual,
+        is_ephemeral: true,
+        total_mib: 100_000,
+        start_avail_mib: 90_000,
+        min_avail_mib: 89_500,
+        end_avail_mib: 89_500,
+    });
+    let mut w_sample = make_sample(1000, 2.0, 3000, 13_000);
+    w_sample.disk_write_kib_s = 3 * 1024 * 1024; // 3 GiB in 1s
+    r11.samples = vec![w_sample];
+    assert!(evaluate_findings(&r11).iter().any(|f| f.id == "XRAY-011"));
+
+    // XRAY-012: Runner right-sizing tip on saturated build >= 90s.
+    let mut r12 = empty_report(4, 16_000);
+    let mut b12 = make_step(0, "Ninja build", PhaseBucket::Build, 120_000);
+    b12.avg_active_cores = 3.6;
+    r12.steps = vec![b12];
+    r12.amdahl = Some(compute_amdahl(&r12.steps, 120_000));
+    r12.samples = (1..=120)
+        .map(|i| make_sample(i * 1000, 3.6, 4000, 12_000))
+        .collect();
+    assert!(evaluate_findings(&r12)
+        .iter()
+        .any(|f| f.id == "XRAY-012" && f.severity == FindingSeverity::Tip));
+
+    // XRAY-013: Slow / heavy cache save.
+    let mut r13 = empty_report(4, 16_000);
+    let mut cr = make_step(0, "Restore cache", PhaseBucket::CacheRestore, 5_000);
+    cr.net_rx_mib = 100.0;
+    let mut cs = make_step(1, "Post Cache", PhaseBucket::CacheSave, 25_000);
+    cs.net_tx_mib = 800.0;
+    r13.steps = vec![cr, cs];
+    r13.amdahl = Some(compute_amdahl(&r13.steps, 100_000));
+    assert!(evaluate_findings(&r13).iter().any(|f| f.id == "XRAY-013"));
+}
+
+#[test]
+fn diff_reports_and_html_report_are_safe_and_sku_aware() {
+    let mut base = empty_report(4, 16_000);
+    base.hardware.cpu_sku_key = Some("xeon-8573c".to_string());
+    base.hardware.cpu_reference_index = Some(1.0);
+    base.run_context.job_duration_ms = 100_000;
+    base.steps = vec![make_step(0, "Build", PhaseBucket::Build, 80_000)];
+    base.samples = vec![make_sample(1000, 2.0, 3000, 13_000)];
+
+    let mut head = base.clone();
+    head.hardware.cpu_sku_key = Some("epyc-7763".to_string());
+    head.hardware.cpu_reference_index = Some(0.8);
+    head.run_context.job_duration_ms = 125_000;
+    head.steps[0].duration_ms = 105_000;
+    head.steps[0].peak_mem_used_mib = 4200;
+
+    let diff = diff_reports(&base, &head);
+    assert!(diff.sku_mismatch);
+    assert_eq!(diff.wall_delta_ms, 25_000);
+    assert_eq!(diff.normalized_head_wall_ms, Some(100_000));
+    let diff_md = render_diff_markdown(&diff);
+    assert!(diff_md.contains("CPU SKU mismatch"));
+    assert!(diff_md.contains("SKU-Normalized Wall-Clock"));
+
+    // HTML escaping + zero external URLs.
+    head.steps[0].name = "Build </script><script>alert(1)</script>".to_string();
+    let html = render_html_report(&head, Some("X-Ray <Title>"));
+    assert!(html.contains("&lt;Title&gt;"));
+    assert!(!html.contains("</script><script>alert(1)"));
+    assert!(!html.contains("http://") && !html.contains("https://"));
 }

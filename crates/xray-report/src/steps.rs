@@ -1,14 +1,18 @@
-//! Step boundary alignment (GitHub Jobs API onto `Runner.Worker` windows) and sample rollups.
+//! Step boundary alignment (GitHub Jobs API onto `Runner.Worker` windows), sub-stage splitting,
+//! sample rollups, grouped tool attribution, and failure autopsy.
+
+use std::collections::HashMap;
 
 use xray_protocol::{
-    ApiStepRecord, ApiStepsInput, BottleneckBadge, Sample1Hz, StepNameSource, StepSummary,
-    StepWindow,
+    ApiStepRecord, ApiStepsInput, BottleneckBadge, FailureAutopsy, PhaseBucket, ProcessSpan,
+    Sample1Hz, StageMarker, StepNameSource, StepSummary, StepWindow, ToolRollup,
 };
 
 use crate::badges::classify_bottleneck_badge;
 use crate::buckets::classify_step_bucket;
 
 const ALIGN_TOLERANCE_MS: i64 = 2_500;
+const MAX_TOOL_ROLLUPS: usize = 40;
 
 /// Inputs for `align_and_rollup_steps`.
 #[derive(Debug)]
@@ -19,10 +23,11 @@ pub struct AlignStepsInput<'a> {
     pub logical_cpus: u32,
     pub step_windows: &'a [StepWindow],
     pub api_steps: Option<&'a ApiStepsInput>,
+    pub markers: &'a [StageMarker],
     pub samples: &'a [Sample1Hz],
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct AlignedStep {
     api_step_number: Option<u32>,
     name: String,
@@ -32,14 +37,17 @@ struct AlignedStep {
     start_ms: u64,
     end_ms: u64,
     observed_commands: Vec<String>,
+    is_substage: bool,
+    bucket_override: Option<PhaseBucket>,
 }
 
-/// Aligns optional API step metadata onto `Runner.Worker` windows and rolls up 1 Hz samples.
+/// Aligns optional API step metadata onto `Runner.Worker` windows, applies optional `xray mark`
+/// sub-stage markers, and rolls up 1 Hz samples into per-step resource footprints.
 #[must_use]
 pub fn align_and_rollup_steps(input: &AlignStepsInput<'_>) -> (StepNameSource, Vec<StepSummary>) {
     let job_dur_ms = input.ended_at_ms.saturating_sub(input.started_at_ms);
 
-    let (source, aligned) = if let Some(api) = input.api_steps.filter(|a| !a.steps.is_empty()) {
+    let (source, mut aligned) = if let Some(api) = input.api_steps.filter(|a| !a.steps.is_empty()) {
         (
             StepNameSource::GithubApi,
             align_api_with_windows(
@@ -70,11 +78,17 @@ pub fn align_and_rollup_steps(input: &AlignStepsInput<'_>) -> (StepNameSource, V
                 start_ms: 0,
                 end_ms,
                 observed_commands: Vec::new(),
+                is_substage: false,
+                bucket_override: None,
             }],
         )
     } else {
         (StepNameSource::Fallback, Vec::new())
     };
+
+    if !input.markers.is_empty() {
+        aligned = apply_stage_markers(aligned, input.markers, input.started_at_ms);
+    }
 
     let summaries = aligned
         .into_iter()
@@ -93,6 +107,13 @@ pub fn align_and_rollup_steps(input: &AlignStepsInput<'_>) -> (StepNameSource, V
     (source, summaries)
 }
 
+fn is_xray_window(win: &StepWindow) -> bool {
+    win.action_slug
+        .as_deref()
+        .is_some_and(|s| s.eq_ignore_ascii_case("warmstash/xray"))
+        || is_xray_step_name(&win.label)
+}
+
 fn align_api_with_windows(
     started_at_ms: u64,
     ended_at_ms: u64,
@@ -102,6 +123,8 @@ fn align_api_with_windows(
     let job_dur_ms = ended_at_ms.saturating_sub(started_at_ms);
     let mut api_sorted: Vec<&ApiStepRecord> = api.steps.iter().collect();
     api_sorted.sort_by_key(|s| s.number);
+    let filtered_windows: Vec<&StepWindow> =
+        windows.iter().filter(|w| !is_xray_window(w)).collect();
 
     // Separate synthetic wrapper rows (`Set up job` / `Complete job`) and exclude `warmstash/xray`.
     let mut matchable_api: Vec<(&ApiStepRecord, Option<(u64, u64)>)> = Vec::new();
@@ -123,6 +146,8 @@ fn align_api_with_windows(
                 start_ms: s_ms,
                 end_ms: e_ms.max(s_ms),
                 observed_commands: Vec::new(),
+                is_substage: false,
+                bucket_override: None,
             });
         } else {
             matchable_api.push((rec, rel_bounds));
@@ -130,7 +155,7 @@ fn align_api_with_windows(
     }
 
     let mut matched_window_for_api: Vec<Option<usize>> = vec![None; matchable_api.len()];
-    let mut used_windows = vec![false; windows.len()];
+    let mut used_windows = vec![false; filtered_windows.len()];
 
     // Pass 1: maximum timestamp overlap within ±2,500 ms tolerance.
     for (ai, (_rec, bounds)) in matchable_api.iter().enumerate() {
@@ -138,7 +163,7 @@ fn align_api_with_windows(
             continue;
         };
         let mut best: Option<(i64, usize)> = None;
-        for (wi, win) in windows.iter().enumerate() {
+        for (wi, win) in filtered_windows.iter().enumerate() {
             if used_windows[wi] {
                 continue;
             }
@@ -158,8 +183,8 @@ fn align_api_with_windows(
 
     // Pass 2: monotonic fallback when nothing overlapped and counts match identically.
     if matched_window_for_api.iter().all(Option::is_none)
-        && !windows.is_empty()
-        && matchable_api.len() == windows.len()
+        && !filtered_windows.is_empty()
+        && matchable_api.len() == filtered_windows.len()
     {
         for (ai, slot) in matched_window_for_api.iter_mut().enumerate() {
             *slot = Some(ai);
@@ -170,7 +195,7 @@ fn align_api_with_windows(
     let mut out = synthetic_rows;
     for (ai, (rec, bounds)) in matchable_api.into_iter().enumerate() {
         if let Some(wi) = matched_window_for_api[ai] {
-            let win = &windows[wi];
+            let win = filtered_windows[wi];
             let s_ms = win.start_ms;
             let e_ms = win.end_ms.unwrap_or(job_dur_ms).max(s_ms);
             out.push(AlignedStep {
@@ -182,6 +207,8 @@ fn align_api_with_windows(
                 start_ms: s_ms,
                 end_ms: e_ms,
                 observed_commands: win.observed_commands.clone(),
+                is_substage: false,
+                bucket_override: None,
             });
         } else {
             let (s_ms, e_ms) = bounds.unwrap_or((0, 0));
@@ -194,6 +221,8 @@ fn align_api_with_windows(
                 start_ms: s_ms,
                 end_ms: e_ms.max(s_ms),
                 observed_commands: Vec::new(),
+                is_substage: false,
+                bucket_override: None,
             });
         }
     }
@@ -206,6 +235,7 @@ fn align_api_with_windows(
 fn windows_only(windows: &[StepWindow], job_dur_ms: u64) -> Vec<AlignedStep> {
     windows
         .iter()
+        .filter(|w| !is_xray_window(w))
         .map(|w| {
             let label = if w.label == "run: shell" {
                 w.observed_commands
@@ -225,9 +255,89 @@ fn windows_only(windows: &[StepWindow], job_dur_ms: u64) -> Vec<AlignedStep> {
                 start_ms: s_ms,
                 end_ms: e_ms,
                 observed_commands: w.observed_commands.clone(),
+                is_substage: false,
+                bucket_override: None,
             }
         })
         .collect()
+}
+
+fn apply_stage_markers(
+    aligned: Vec<AlignedStep>,
+    markers: &[StageMarker],
+    started_at_ms: u64,
+) -> Vec<AlignedStep> {
+    let mut rel_markers: Vec<(u64, &str)> = markers
+        .iter()
+        .filter(|m| !m.name.trim().is_empty())
+        .map(|m| (m.ts_ms.saturating_sub(started_at_ms), m.name.trim()))
+        .collect();
+    rel_markers.sort_by_key(|(t, _)| *t);
+
+    let mut out = Vec::with_capacity(aligned.len());
+    for step in aligned {
+        let skipped = step
+            .conclusion
+            .as_deref()
+            .is_some_and(|c| c.eq_ignore_ascii_case("skipped"));
+        if skipped || is_synthetic_gha_step(&step.name) || step.end_ms <= step.start_ms {
+            out.push(step);
+            continue;
+        }
+        let inside: Vec<(u64, &str)> = rel_markers
+            .iter()
+            .copied()
+            .filter(|(t, _)| *t >= step.start_ms && *t <= step.end_ms)
+            .collect();
+        if inside.is_empty() {
+            out.push(step);
+            continue;
+        }
+        let parent_bucket = classify_step_bucket(
+            &step.name,
+            step.action_slug.as_deref(),
+            &step.observed_commands,
+        );
+        if inside[0].0.saturating_sub(step.start_ms) >= 500 {
+            out.push(AlignedStep {
+                api_step_number: step.api_step_number,
+                name: format!("{} › (init)", step.name),
+                name_source: step.name_source,
+                action_slug: step.action_slug.clone(),
+                conclusion: step.conclusion.clone(),
+                start_ms: step.start_ms,
+                end_ms: inside[0].0,
+                observed_commands: step.observed_commands.clone(),
+                is_substage: true,
+                bucket_override: Some(parent_bucket),
+            });
+        }
+        for (idx, (m_start, m_name)) in inside.iter().enumerate() {
+            let m_end = inside
+                .get(idx + 1)
+                .map_or(step.end_ms, |(next_t, _)| *next_t)
+                .max(*m_start);
+            let marker_bucket = classify_step_bucket(m_name, None, &[]);
+            let resolved_bucket = if marker_bucket == PhaseBucket::Other {
+                parent_bucket
+            } else {
+                marker_bucket
+            };
+            out.push(AlignedStep {
+                api_step_number: step.api_step_number,
+                name: format!("{} › {m_name}", step.name),
+                name_source: step.name_source,
+                action_slug: step.action_slug.clone(),
+                conclusion: step.conclusion.clone(),
+                start_ms: *m_start,
+                end_ms: m_end,
+                observed_commands: Vec::new(),
+                is_substage: true,
+                bucket_override: Some(resolved_bucket),
+            });
+        }
+    }
+    out
 }
 
 fn resolve_api_rel_bounds(
@@ -248,7 +358,10 @@ fn resolve_api_rel_bounds(
 }
 
 fn is_xray_step_name(name: &str) -> bool {
-    name.to_ascii_lowercase().contains("warmstash/xray")
+    let low = name.to_ascii_lowercase();
+    low.contains("warmstash/xray")
+        || low.contains("warmstash x-ray")
+        || low.contains("warmstash xray")
 }
 
 fn is_synthetic_gha_step(name: &str) -> bool {
@@ -266,12 +379,19 @@ fn rollup_step(
     logical_cpus: u32,
 ) -> StepSummary {
     let duration_ms = st.end_ms.saturating_sub(st.start_ms);
-    let bucket = classify_step_bucket(&st.name, st.action_slug.as_deref(), &st.observed_commands);
+    let bucket = st.bucket_override.unwrap_or_else(|| {
+        classify_step_bucket(&st.name, st.action_slug.as_deref(), &st.observed_commands)
+    });
+    let skipped = st
+        .conclusion
+        .as_deref()
+        .is_some_and(|c| c.eq_ignore_ascii_case("skipped"));
 
     let step_samples: Vec<&Sample1Hz> = samples
         .iter()
         .filter(|s| s.t_ms >= st.start_ms && s.t_ms <= st.end_ms)
         .collect();
+    let baseline_sample = samples.iter().rev().find(|s| s.t_ms <= st.start_ms);
 
     let sample_count = step_samples.len() as u32;
     let interval_s = sample_interval_ms.max(1) as f64 / 1000.0;
@@ -289,12 +409,15 @@ fn rollup_step(
         sample_count,
         avg_active_cores: 0.0,
         p95_active_cores: 0.0,
+        cpu_core_seconds: 0.0,
         max_single_core_pct: 0.0,
         cpu_user_pct: 0.0,
         cpu_sys_pct: 0.0,
         cpu_iowait_pct: 0.0,
         cpu_steal_pct: 0.0,
+        start_mem_used_mib: 0,
         peak_mem_used_mib: 0,
+        peak_mem_delta_mib: 0,
         min_mem_avail_mib: 0,
         peak_swap_used_mib: 0,
         psi_cpu_some_avg_pct: None,
@@ -305,13 +428,18 @@ fn rollup_step(
         disk_read_mib: 0.0,
         disk_write_mib: 0.0,
         disk_io_util_avg_pct: 0.0,
+        disk_space_delta_mib: 0,
+        peak_disk_space_delta_mib: 0,
+        min_root_avail_mib: None,
         net_rx_mib: 0.0,
         net_tx_mib: 0.0,
         bottleneck_badge: BottleneckBadge::None,
         observed_commands: st.observed_commands,
+        is_substage: st.is_substage,
+        skipped,
     };
 
-    if !step_samples.is_empty() {
+    if !step_samples.is_empty() && !skipped {
         let n = step_samples.len() as f64;
         let mut active_vals: Vec<f64> = Vec::with_capacity(step_samples.len());
         let mut sum_active = 0.0;
@@ -382,14 +510,33 @@ fn rollup_step(
         active_vals.sort_by(f64::total_cmp);
         let p95_idx = ((active_vals.len() * 95).div_ceil(100)).saturating_sub(1);
 
-        summary.avg_active_cores = round2(sum_active / n);
+        let avg_active = sum_active / n;
+        let start_sample = baseline_sample.unwrap_or(step_samples[0]);
+        let end_sample = step_samples[step_samples.len() - 1];
+        let start_mem = start_sample.mem_used_mib;
+        let start_avail = start_sample
+            .workspace_avail_mib
+            .unwrap_or(start_sample.root_avail_mib);
+        let end_avail = end_sample
+            .workspace_avail_mib
+            .unwrap_or(end_sample.root_avail_mib);
+        let min_avail_disk = step_samples
+            .iter()
+            .map(|s| s.workspace_avail_mib.unwrap_or(s.root_avail_mib))
+            .fold(start_avail, u64::min);
+        let min_root = step_samples.iter().map(|s| s.root_avail_mib).min();
+
+        summary.avg_active_cores = round2(avg_active);
         summary.p95_active_cores = round2(active_vals[p95_idx]);
+        summary.cpu_core_seconds = round2(avg_active * (duration_ms as f64 / 1000.0));
         summary.max_single_core_pct = round2(max_core);
         summary.cpu_user_pct = round2(sum_user / n);
         summary.cpu_sys_pct = round2(sum_sys / n);
         summary.cpu_iowait_pct = round2(sum_iowait / n);
         summary.cpu_steal_pct = round2(sum_steal / n);
+        summary.start_mem_used_mib = start_mem;
         summary.peak_mem_used_mib = peak_mem;
+        summary.peak_mem_delta_mib = peak_mem as i64 - start_mem as i64;
         summary.min_mem_avail_mib = if min_avail == u64::MAX { 0 } else { min_avail };
         summary.peak_swap_used_mib = peak_swap;
         summary.psi_cpu_some_avg_pct =
@@ -403,12 +550,215 @@ fn rollup_step(
         summary.disk_read_mib = round2(sum_disk_r * interval_s / 1024.0);
         summary.disk_write_mib = round2(sum_disk_w * interval_s / 1024.0);
         summary.disk_io_util_avg_pct = round2(sum_disk_util / n);
+        summary.disk_space_delta_mib = start_avail as i64 - end_avail as i64;
+        summary.peak_disk_space_delta_mib = (start_avail as i64 - min_avail_disk as i64).max(0);
+        summary.min_root_avail_mib = min_root;
         summary.net_rx_mib = round2(sum_net_rx * interval_s / 1024.0);
         summary.net_tx_mib = round2(sum_net_tx * interval_s / 1024.0);
         summary.bottleneck_badge = classify_bottleneck_badge(&summary, logical_cpus);
     }
 
     summary
+}
+
+/// Remaps every `ProcessSpan::step_index` onto the final aligned/split `steps[]` index
+/// and aggregates spans by `(step_index, comm)` into ranked `ToolRollup` entries.
+#[must_use]
+pub fn reconcile_spans_and_build_tool_rollups(
+    spans: &mut [ProcessSpan],
+    steps: &[StepSummary],
+) -> Vec<ToolRollup> {
+    let active_steps: Vec<&StepSummary> = steps.iter().filter(|s| !s.skipped).collect();
+
+    for sp in spans.iter_mut() {
+        let mut best: Option<(i64, usize)> = None;
+        for step in &active_steps {
+            let overlap = (sp.end_ms as i64).min(step.end_ms as i64)
+                - (sp.start_ms as i64).max(step.start_ms as i64);
+            if overlap > 0 && best.is_none_or(|(b, _)| overlap > b) {
+                best = Some((overlap, step.index));
+            }
+        }
+        if let Some((_, idx)) = best {
+            sp.step_index = Some(idx);
+        } else if let Some(s) = active_steps
+            .iter()
+            .find(|s| sp.start_ms >= s.start_ms && sp.start_ms <= s.end_ms)
+        {
+            sp.step_index = Some(s.index);
+        } else if let Some(existing) = sp.step_index {
+            if !steps.iter().any(|s| s.index == existing && !s.skipped) {
+                sp.step_index = active_steps
+                    .iter()
+                    .min_by_key(|s| s.start_ms.abs_diff(sp.start_ms))
+                    .map(|s| s.index);
+            }
+        }
+    }
+
+    let mut grouped: HashMap<(Option<usize>, String), ToolRollup> = HashMap::new();
+    for sp in spans.iter() {
+        let key = (sp.step_index, sp.comm.clone());
+        let entry = grouped.entry(key).or_insert_with(|| ToolRollup {
+            step_index: sp.step_index,
+            comm: sp.comm.clone(),
+            sample_argv: sp.argv_redacted.clone(),
+            invocations: 0,
+            total_duration_ms: 0,
+            total_cpu_ms: 0,
+            peak_rss_mib: 0,
+            total_read_mib: 0.0,
+            total_write_mib: 0.0,
+        });
+        entry.invocations = entry.invocations.saturating_add(1);
+        entry.total_duration_ms = entry.total_duration_ms.saturating_add(sp.duration_ms);
+        entry.total_cpu_ms = entry.total_cpu_ms.saturating_add(sp.cpu_ms);
+        if sp.peak_rss_mib > entry.peak_rss_mib {
+            entry.peak_rss_mib = sp.peak_rss_mib;
+            if !sp.argv_redacted.is_empty() {
+                entry.sample_argv.clone_from(&sp.argv_redacted);
+            }
+        }
+        entry.total_read_mib += sp.read_mib;
+        entry.total_write_mib += sp.write_mib;
+    }
+
+    let mut rollups: Vec<ToolRollup> = grouped
+        .into_values()
+        .map(|mut r| {
+            r.total_read_mib = round2(r.total_read_mib);
+            r.total_write_mib = round2(r.total_write_mib);
+            r
+        })
+        .collect();
+
+    rollups.sort_by(|a, b| {
+        b.total_cpu_ms
+            .cmp(&a.total_cpu_ms)
+            .then_with(|| {
+                (b.total_read_mib + b.total_write_mib)
+                    .total_cmp(&(a.total_read_mib + a.total_write_mib))
+            })
+            .then_with(|| b.peak_rss_mib.cmp(&a.peak_rss_mib))
+            .then_with(|| a.comm.cmp(&b.comm))
+    });
+    rollups.truncate(MAX_TOOL_ROLLUPS);
+    rollups
+}
+
+/// Diagnoses the trailing 10 seconds before the primary failed step when any step fails.
+#[must_use]
+pub fn compute_failure_autopsy(
+    steps: &[StepSummary],
+    samples: &[Sample1Hz],
+) -> Option<FailureAutopsy> {
+    let failed: Vec<&StepSummary> = steps
+        .iter()
+        .filter(|s| {
+            s.conclusion
+                .as_deref()
+                .is_some_and(|c| c.eq_ignore_ascii_case("failure"))
+        })
+        .collect();
+    let primary = *failed.first()?;
+    let failed_steps: Vec<String> = failed.iter().map(|s| s.name.clone()).collect();
+
+    let win_start = primary.end_ms.saturating_sub(10_000);
+    let win_end = primary.end_ms.saturating_add(1_000);
+    let trailing: Vec<&Sample1Hz> = samples
+        .iter()
+        .filter(|s| s.t_ms >= win_start && s.t_ms <= win_end)
+        .collect();
+
+    let (avg_cores, peak_mem, min_avail, peak_swap, min_root, max_psi_mem, avg_steal) =
+        if trailing.is_empty() {
+            (
+                primary.avg_active_cores,
+                primary.peak_mem_used_mib,
+                primary.min_mem_avail_mib,
+                primary.peak_swap_used_mib,
+                primary.min_root_avail_mib,
+                primary.psi_mem_full_max_pct,
+                primary.cpu_steal_pct,
+            )
+        } else {
+            let n = trailing.len() as f64;
+            let avg_c = trailing.iter().map(|s| s.active_cores).sum::<f64>() / n;
+            let avg_st = trailing.iter().map(|s| s.cpu_steal_pct).sum::<f64>() / n;
+            let p_mem = trailing.iter().map(|s| s.mem_used_mib).max().unwrap_or(0);
+            let m_avail = trailing.iter().map(|s| s.mem_avail_mib).min().unwrap_or(0);
+            let p_swap = trailing.iter().map(|s| s.swap_used_mib).max().unwrap_or(0);
+            let m_root = trailing.iter().map(|s| s.root_avail_mib).min();
+            let psi = trailing
+                .iter()
+                .filter_map(|s| s.psi_mem_full_pct)
+                .reduce(f64::max);
+            (avg_c, p_mem, m_avail, p_swap, m_root, psi, avg_st)
+        };
+
+    let (likely_cause, diagnosis) = if min_root.is_some_and(|v| v <= 512) {
+        (
+            "disk_exhaustion",
+            format!(
+                "Root filesystem dropped to {} MiB free right before `{}` failed.",
+                min_root.unwrap_or(0),
+                primary.name
+            ),
+        )
+    } else if (min_avail > 0 && min_avail <= 512)
+        || max_psi_mem.is_some_and(|p| p >= 5.0)
+        || peak_swap >= 512
+    {
+        (
+            "oom_or_memory_pressure",
+            format!(
+                "Memory headroom collapsed (min {min_avail} MiB avail, peak {peak_mem} MiB used, swap {peak_swap} MiB, mem PSI full {:.1}%) near failure.",
+                max_psi_mem.unwrap_or(0.0),
+            ),
+        )
+    } else if primary.duration_ms >= 30_000 && avg_cores < 0.15 {
+        (
+            "hang_or_idle_timeout",
+            format!(
+                "`{}` ran {:.1}s with only {:.2} avg active cores in its final 10s — check for a stalled network call, lock wait, or hung test.",
+                primary.name,
+                primary.duration_ms as f64 / 1000.0,
+                avg_cores,
+            ),
+        )
+    } else if avg_steal >= 15.0 {
+        (
+            "cpu_steal_contention",
+            format!(
+                "Hypervisor CPU steal averaged {avg_steal:.1}% in the final 10s of `{}`.",
+                primary.name
+            ),
+        )
+    } else {
+        (
+            "application_failure",
+            format!(
+                "No RAM/disk/hang signature in the final 10s of `{}` (avg {:.2} cores, peak {peak_mem} MiB RAM, min {} MiB `/` free).",
+                primary.name,
+                avg_cores,
+                min_root.unwrap_or(0),
+            ),
+        )
+    };
+
+    Some(FailureAutopsy {
+        failed_steps,
+        primary_failed_step: primary.name.clone(),
+        primary_failed_duration_ms: primary.duration_ms,
+        likely_cause: likely_cause.to_string(),
+        diagnosis,
+        trailing_avg_active_cores: round2(avg_cores),
+        trailing_peak_mem_mib: peak_mem,
+        trailing_min_mem_avail_mib: min_avail,
+        trailing_peak_swap_mib: peak_swap,
+        trailing_min_root_avail_mib: min_root,
+        trailing_psi_mem_full_max_pct: max_psi_mem.map(round2),
+    })
 }
 
 /// Parses an RFC-3339 UTC/offset timestamp (`YYYY-MM-DDTHH:MM:SS(.frac)?(Z|±HH:MM)`) into Unix ms.

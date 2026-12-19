@@ -1,19 +1,21 @@
-//! `warmstash/xray` CLI binary (`init`, `sample`, `forensics`, and `report`).
+//! `warmstash/xray` CLI binary (`init`, `sample`, `forensics`, `mark`, `diff`, and `report`).
 //!
 //! Uses a tiny zero-dependency argument parser to keep the compressed release binary well under
-//! the 400 KiB `.zst` budget.
+//! the 500 KiB `.zst` budget.
 
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use serde::Serialize;
 use xray_protocol::{
     ApiStepsInput, BottleneckBadge, CollectorMeta, RunContextInput, Sample1Hz, SamplerRunOutput,
-    TelemetryLevel, WorkspaceForensics, SCHEMA_VERSION,
+    StageMarker, TelemetryLevel, WorkspaceForensics, XrayReport, SCHEMA_VERSION,
 };
 use xray_report::{
-    build_report, render_markdown_summary, run_workspace_forensics, BuildReportInput,
+    build_report, diff_reports, parse_markers_text, render_diff_markdown, render_html_report,
+    render_markdown_summary, run_workspace_forensics, BuildReportInput,
 };
 use xray_sampler::hardware::utc_now_ms;
 use xray_sampler::proc_parsers::format_rfc3339_utc_ms;
@@ -31,7 +33,9 @@ Commands:
   init       Capture hardware/storage fingerprint and Runner.Worker PID
   sample     Run background /proc, PSI, disk, net, and process-tree sampling
   forensics  Run bounded read-only workspace forensics (<100 ms budget)
-  report     Build canonical xray-report.json and Markdown summary
+  mark       Append a timestamped sub-stage marker to $XRAY_MARKER_FILE
+  diff       Compare two xray-report.json files (SKU-aware)
+  report     Build canonical xray-report.json, Markdown summary, and HTML timeline
 
 Options:
   -h, --help     Print help
@@ -49,11 +53,23 @@ Usage: xray sample --state-dir <DIR> [--interval-ms <MS>] [--proc-interval-ms <M
 const FORENSICS_USAGE: &str = "\
 Usage: xray forensics --state-dir <DIR> [--workspace <DIR>] [--telemetry-level standard|minimal]
 ";
+const MARK_USAGE: &str = "\
+Usage: xray mark <LABEL> [--file <PATH>]
+";
+const DIFF_USAGE: &str = "\
+Usage: xray diff <BASE_JSON> <HEAD_JSON> [--format md|json] [--out <PATH>]
+";
 const REPORT_USAGE: &str = "\
-Usage: xray report --state-dir <DIR> [--out-json <PATH>] [--out-md <PATH>]
-                   [--api-steps <PATH>] [--context-json <PATH>]
+Usage: xray report --state-dir <DIR> [--out-json <PATH>] [--out-md <PATH>] [--out-html <PATH>]
+                   [--markers <PATH>] [--api-steps <PATH>] [--context-json <PATH>]
                    [--summary-title <STR>] [--workspace <DIR>] [--run-forensics]
 ";
+
+#[derive(Debug, PartialEq, Eq)]
+enum DiffFormat {
+    Markdown,
+    Json,
+}
 
 #[derive(Debug, PartialEq, Eq)]
 enum CliAction {
@@ -77,6 +93,16 @@ enum CliAction {
         workspace: Option<PathBuf>,
         telemetry_level: TelemetryLevel,
     },
+    Mark {
+        label: String,
+        file: Option<PathBuf>,
+    },
+    Diff {
+        base_json: PathBuf,
+        head_json: PathBuf,
+        format: DiffFormat,
+        out: Option<PathBuf>,
+    },
     Report(ReportArgs),
 }
 
@@ -85,6 +111,8 @@ struct ReportArgs {
     state_dir: PathBuf,
     out_json: Option<PathBuf>,
     out_md: Option<PathBuf>,
+    out_html: Option<PathBuf>,
+    markers: Option<PathBuf>,
     api_steps: Option<PathBuf>,
     context_json: Option<PathBuf>,
     summary_title: Option<String>,
@@ -114,6 +142,8 @@ struct ForensicsSummary {
 struct ReportCliSummary {
     report_json_path: String,
     report_md_path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    report_html_path: Option<String>,
     avg_active_cores: f64,
     peak_mem_used_mib: u64,
     min_root_avail_mib: Option<u64>,
@@ -167,6 +197,13 @@ fn main() -> ExitCode {
             workspace,
             telemetry_level,
         } => run_forensics(&state_dir, workspace.as_deref(), telemetry_level),
+        CliAction::Mark { label, file } => run_mark(&label, file.as_deref()),
+        CliAction::Diff {
+            base_json,
+            head_json,
+            format,
+            out,
+        } => run_diff(&base_json, &head_json, &format, out.as_deref()),
         CliAction::Report(args) => run_report(args),
     };
 
@@ -189,6 +226,8 @@ fn parse_cli_args(args: &[String]) -> Result<CliAction, String> {
         "init" => parse_init(&args[1..]),
         "sample" => parse_sample(&args[1..]),
         "forensics" => parse_forensics(&args[1..]),
+        "mark" => parse_mark(&args[1..]),
+        "diff" => parse_diff(&args[1..]),
         "report" => parse_report(&args[1..]),
         other => Err(format!("unknown subcommand '{other}'")),
     }
@@ -344,10 +383,87 @@ fn parse_forensics(args: &[String]) -> Result<CliAction, String> {
     })
 }
 
+fn parse_mark(args: &[String]) -> Result<CliAction, String> {
+    let mut label: Option<String> = None;
+    let mut file: Option<PathBuf> = None;
+    let mut iter = args.iter();
+
+    while let Some(raw) = iter.next() {
+        let (flag, inline) = split_flag(raw);
+        match flag {
+            "-h" | "--help" => return Ok(CliAction::Help(MARK_USAGE)),
+            "--file" => {
+                file = Some(PathBuf::from(next_flag_value(flag, inline, &mut iter)?));
+            }
+            other if other.starts_with('-') => {
+                return Err(format!("unknown option '{other}' for mark"));
+            }
+            positional => {
+                if label.is_some() {
+                    return Err("mark accepts exactly one <LABEL> argument".to_string());
+                }
+                label = Some(positional.to_string());
+            }
+        }
+    }
+
+    let label = label
+        .filter(|l| !l.trim().is_empty())
+        .ok_or_else(|| "missing required <LABEL> for mark".to_string())?;
+    Ok(CliAction::Mark { label, file })
+}
+
+fn parse_diff(args: &[String]) -> Result<CliAction, String> {
+    let mut positionals: Vec<PathBuf> = Vec::new();
+    let mut format = DiffFormat::Markdown;
+    let mut out: Option<PathBuf> = None;
+    let mut iter = args.iter();
+
+    while let Some(raw) = iter.next() {
+        let (flag, inline) = split_flag(raw);
+        match flag {
+            "-h" | "--help" => return Ok(CliAction::Help(DIFF_USAGE)),
+            "--format" => {
+                let v = next_flag_value(flag, inline, &mut iter)?;
+                format = match v {
+                    "md" | "markdown" => DiffFormat::Markdown,
+                    "json" => DiffFormat::Json,
+                    other => {
+                        return Err(format!(
+                            "invalid --format '{other}' (expected 'md' or 'json')"
+                        ));
+                    }
+                };
+            }
+            "--out" => {
+                out = Some(PathBuf::from(next_flag_value(flag, inline, &mut iter)?));
+            }
+            other if other.starts_with('-') => {
+                return Err(format!("unknown option '{other}' for diff"));
+            }
+            positional => positionals.push(PathBuf::from(positional)),
+        }
+    }
+
+    if positionals.len() != 2 {
+        return Err("diff requires <BASE_JSON> and <HEAD_JSON>".to_string());
+    }
+    let head_json = positionals.remove(1);
+    let base_json = positionals.remove(0);
+    Ok(CliAction::Diff {
+        base_json,
+        head_json,
+        format,
+        out,
+    })
+}
+
 fn parse_report(args: &[String]) -> Result<CliAction, String> {
     let mut state_dir: Option<PathBuf> = None;
     let mut out_json = None;
     let mut out_md = None;
+    let mut out_html = None;
+    let mut markers = None;
     let mut api_steps = None;
     let mut context_json = None;
     let mut summary_title = None;
@@ -367,6 +483,12 @@ fn parse_report(args: &[String]) -> Result<CliAction, String> {
             }
             "--out-md" => {
                 out_md = Some(PathBuf::from(next_flag_value(flag, inline, &mut iter)?));
+            }
+            "--out-html" => {
+                out_html = Some(PathBuf::from(next_flag_value(flag, inline, &mut iter)?));
+            }
+            "--markers" => {
+                markers = Some(PathBuf::from(next_flag_value(flag, inline, &mut iter)?));
             }
             "--api-steps" => {
                 api_steps = Some(PathBuf::from(next_flag_value(flag, inline, &mut iter)?));
@@ -395,6 +517,8 @@ fn parse_report(args: &[String]) -> Result<CliAction, String> {
         state_dir,
         out_json,
         out_md,
+        out_html,
+        markers,
         api_steps,
         context_json,
         summary_title,
@@ -482,6 +606,53 @@ fn run_forensics(
     Ok(())
 }
 
+fn run_mark(label: &str, file: Option<&Path>) -> Result<(), Box<dyn std::error::Error>> {
+    let target = file.map(Path::to_path_buf).or_else(|| {
+        std::env::var_os("XRAY_MARKER_FILE")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+    });
+    let Some(path) = target else {
+        eprintln!("xray mark: XRAY_MARKER_FILE not set; skipping marker '{label}'");
+        return Ok(());
+    };
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)?;
+        }
+    }
+    let marker = StageMarker {
+        ts_ms: utc_now_ms(),
+        name: label.trim().to_string(),
+    };
+    let mut line = serde_json::to_string(&marker)?;
+    line.push('\n');
+    let mut f = OpenOptions::new().create(true).append(true).open(&path)?;
+    f.write_all(line.as_bytes())?;
+    Ok(())
+}
+
+fn run_diff(
+    base_path: &Path,
+    head_path: &Path,
+    format: &DiffFormat,
+    out_path: Option<&Path>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let base: XrayReport = serde_json::from_slice(&fs::read(base_path)?)?;
+    let head: XrayReport = serde_json::from_slice(&fs::read(head_path)?)?;
+    let diff = diff_reports(&base, &head);
+    let rendered = match format {
+        DiffFormat::Markdown => render_diff_markdown(&diff),
+        DiffFormat::Json => serde_json::to_string_pretty(&diff)?,
+    };
+    if let Some(path) = out_path {
+        write_text_atomic(path, &rendered)?;
+    } else {
+        println!("{rendered}");
+    }
+    Ok(())
+}
+
 fn run_report(args: ReportArgs) -> Result<(), Box<dyn std::error::Error>> {
     let init = load_init_state(&args.state_dir.join("init.json"))?;
     let (samples, sample_parse_warnings) =
@@ -548,6 +719,16 @@ fn run_report(args: ReportArgs) -> Result<(), Box<dyn std::error::Error>> {
     };
     overlay_gha_env(&mut context);
 
+    let markers_path = args
+        .markers
+        .clone()
+        .unwrap_or_else(|| args.state_dir.join("markers.jsonl"));
+    let markers = if markers_path.exists() {
+        fs::read_to_string(&markers_path).map_or_default(|t| parse_markers_text(&t))
+    } else {
+        Vec::new()
+    };
+
     let post_ended_at_utc = Some(format_rfc3339_utc_ms(utc_now_ms()));
     let report = build_report(BuildReportInput {
         init,
@@ -555,6 +736,7 @@ fn run_report(args: ReportArgs) -> Result<(), Box<dyn std::error::Error>> {
         samples,
         forensics,
         api_steps,
+        markers,
         context,
         post_ended_at_utc,
     });
@@ -568,6 +750,13 @@ fn run_report(args: ReportArgs) -> Result<(), Box<dyn std::error::Error>> {
         .unwrap_or_else(|| args.state_dir.join("xray-summary.md"));
     write_json_atomic(&out_json, &report)?;
     write_text_atomic(&out_md, &markdown)?;
+    let report_html_path = if let Some(ref html_path) = args.out_html {
+        let html = render_html_report(&report, args.summary_title.as_deref());
+        write_text_atomic(html_path, &html)?;
+        Some(html_path.to_string_lossy().into_owned())
+    } else {
+        None
+    };
 
     let interval_s = report.collector_meta.sample_interval_ms.max(1) as f64 / 1000.0;
     let avg_active_cores = if report.samples.is_empty() {
@@ -617,6 +806,7 @@ fn run_report(args: ReportArgs) -> Result<(), Box<dyn std::error::Error>> {
     let summary = ReportCliSummary {
         report_json_path: out_json.to_string_lossy().into_owned(),
         report_md_path: out_md.to_string_lossy().into_owned(),
+        report_html_path,
         avg_active_cores,
         peak_mem_used_mib,
         min_root_avail_mib,
@@ -818,6 +1008,9 @@ mod tests {
                 "--out-json",
                 "/tmp/r.json",
                 "--out-md=/tmp/r.md",
+                "--out-html=/tmp/r.html",
+                "--markers",
+                "/tmp/m.jsonl",
                 "--api-steps",
                 "/tmp/steps.json",
                 "--context-json=/tmp/ctx.json",
@@ -831,12 +1024,40 @@ mod tests {
                 state_dir: PathBuf::from("/tmp/st"),
                 out_json: Some(PathBuf::from("/tmp/r.json")),
                 out_md: Some(PathBuf::from("/tmp/r.md")),
+                out_html: Some(PathBuf::from("/tmp/r.html")),
+                markers: Some(PathBuf::from("/tmp/m.jsonl")),
                 api_steps: Some(PathBuf::from("/tmp/steps.json")),
                 context_json: Some(PathBuf::from("/tmp/ctx.json")),
                 summary_title: Some("My Title".to_string()),
                 workspace: Some(PathBuf::from("/repo")),
                 run_forensics: true,
             })
+        );
+
+        assert_eq!(
+            parse_cli_args(&s(&["mark", "compile phase", "--file=/tmp/m.jsonl"])).unwrap(),
+            CliAction::Mark {
+                label: "compile phase".to_string(),
+                file: Some(PathBuf::from("/tmp/m.jsonl")),
+            }
+        );
+
+        assert_eq!(
+            parse_cli_args(&s(&[
+                "diff",
+                "a.json",
+                "b.json",
+                "--format=json",
+                "--out",
+                "d.json"
+            ]))
+            .unwrap(),
+            CliAction::Diff {
+                base_json: PathBuf::from("a.json"),
+                head_json: PathBuf::from("b.json"),
+                format: DiffFormat::Json,
+                out: Some(PathBuf::from("d.json")),
+            }
         );
     }
 
