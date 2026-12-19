@@ -206,9 +206,14 @@ assert.ok(
   `expected <=-100 MiB disk cleanup, got ${JSON.stringify(cleanStage)}`,
 );
 assert.ok(report.amdahl && report.amdahl.buckets.length > 0, "missing amdahl buckets");
+assert.ok(md.includes("Runner Identity & Capacity Gauges"), "missing capacity gauges");
 assert.ok(md.includes("STAGE"), "missing STAGE ribbon");
 assert.ok(md.includes("SPACE"), "missing SPACE sparkline");
-assert.ok(md.includes("Interactive Charts (Mermaid)"), "missing Mermaid block");
+assert.ok(md.includes("```mermaid") && md.includes("xychart-beta") && md.includes("gantt"), "missing visible Mermaid charts");
+assert.ok(
+  md.includes("Space reclaimed:") || md.includes("Storage Reclaimed by Stage"),
+  "missing reclaimed storage indicator",
+);
 assert.ok(!md.includes("\x1b"), "ANSI escape leaked into summary");
 assert.ok(
   html.includes('<script id="xray-data" type="application/json">'),

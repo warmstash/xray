@@ -287,7 +287,7 @@ fn apply_stage_markers(
         let inside: Vec<(u64, &str)> = rel_markers
             .iter()
             .copied()
-            .filter(|(t, _)| *t >= step.start_ms && *t <= step.end_ms)
+            .filter(|(t, _)| *t >= step.start_ms && *t < step.end_ms)
             .collect();
         if inside.is_empty() {
             out.push(step);

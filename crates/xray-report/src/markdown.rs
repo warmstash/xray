@@ -1,18 +1,22 @@
-//! Deterministic `$GITHUB_STEP_SUMMARY` Markdown renderer (`docs/specs/xray-v1.md` section 6).
+//! Visual-first deterministic `$GITHUB_STEP_SUMMARY` Markdown renderer.
+//!
+//! Produces dark/light-safe GitHub-flavored Markdown with native Mermaid charts (`pie`, `gantt`,
+//! single-metric `xychart-beta` stage and timeline graphs), inline block gauges, emoji bottleneck
+//! badges, and collapsible deep-dive tables.
 
 use std::fmt::Write;
 
 use xray_protocol::{
-    DiskTransport, FindingSeverity, PhaseBucket, StepNameSource, StepSummary, TelemetryLevel,
-    XrayReport,
+    AmdahlBucket, BottleneckBadge, DiskTransport, FindingSeverity, PhaseBucket, StepNameSource,
+    StepSummary, TelemetryLevel, XrayReport,
 };
 
-use crate::badges::badge_display_label;
 use crate::buckets::{bucket_short_label, bucket_stage_code};
 use crate::skus::lookup_sku_info;
 
 const MAX_SUMMARY_BYTES: usize = 256 * 1024;
 const SPARK_BINS: usize = 48;
+const XY_BINS: usize = 20;
 const SPARK_CHARS: &[char] = &['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
 
 /// Renders a deterministic, dark/light-mode-safe Markdown summary for `$GITHUB_STEP_SUMMARY`.
@@ -21,7 +25,7 @@ const SPARK_CHARS: &[char] = &['▁', '▂', '▃', '▄', '▅', '▆', '▇', 
 /// never embeds external images or HTML `<style>` tags, and enforces the `256 KiB` hard cap.
 #[must_use]
 pub fn render_markdown_summary(report: &XrayReport, title: Option<&str>) -> String {
-    let mut out = String::with_capacity(4096);
+    let mut out = String::with_capacity(8192);
     let heading = title
         .map(sanitize_plain)
         .filter(|s| !s.is_empty())
@@ -32,14 +36,18 @@ pub fn render_markdown_summary(report: &XrayReport, title: Option<&str>) -> Stri
     let kpi = compute_kpi(report);
     let _ = writeln!(
         out,
-        "| Wall-Clock | Active Cores (Avg / p95) | Peak RAM / Min Avail | Disk R / W | Net RX / TX | Min `/` Free | Findings |"
+        "| Wall-Clock | Compute | Active Cores (Avg / p95) | Peak RAM / Min Avail | Disk R / W | Net RX / TX | Min `/` Free | Findings |"
     );
-    let _ = writeln!(out, "| ---: | ---: | ---: | ---: | ---: | ---: | ---: |");
     let _ = writeln!(
         out,
-        "| **{}** (`{:.1}s`) | **{:.2} / {:.2}** of `{}` | **{}** / `{}` | `{}` / `{}` | `{}` / `{}` | `{}` | `{}` |",
+        "| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |"
+    );
+    let _ = writeln!(
+        out,
+        "| **{}** (`{:.1}s`) | **{:.1}** core-s | **{:.2} / {:.2}** of `{}` | **{}** / `{}` | `{}` / `{}` | `{}` / `{}` | `{}` | `{}` |",
         fmt_duration_short(report.run_context.job_duration_ms),
         report.run_context.job_duration_ms as f64 / 1000.0,
+        kpi.core_seconds,
         kpi.avg_active_cores,
         kpi.p95_active_cores,
         report.hardware.logical_cpus,
@@ -53,7 +61,7 @@ pub fn render_markdown_summary(report: &XrayReport, title: Option<&str>) -> Stri
         fmt_finding_counts(report),
     );
 
-    // Failure Autopsy Banner (promoted to top when any step failed)
+    // Failure Autopsy Banner (promoted directly beneath KPI when any step failed).
     if let Some(ref autopsy) = report.failure_autopsy {
         let _ = writeln!(
             out,
@@ -65,86 +73,10 @@ pub fn render_markdown_summary(report: &XrayReport, title: Option<&str>) -> Stri
         );
     }
 
-    // Hardware & Storage Identity
-    let _ = writeln!(out, "\n### Runner Hardware & Storage Identity");
-    let sku_desc = if let Some(ref sku_key) = report.hardware.cpu_sku_key {
-        let info = lookup_sku_info(Some(sku_key.as_str()));
-        let tier = info
-            .map(|s| s.class_label)
-            .or(report.hardware.cpu_sku_tier.as_deref())
-            .unwrap_or("unknown");
-        format!(" (`{sku_key}`, **{tier}**)")
-    } else {
-        String::new()
-    };
-    let cores_extra = report
-        .hardware
-        .physical_cores
-        .map_or(String::new(), |c| format!(" (`{c}` cores)"));
-    let hv = report
-        .hardware
-        .hypervisor
-        .as_deref()
-        .map_or(String::new(), |h| format!(" · {}", sanitize_plain(h)));
-    let _ = writeln!(
-        out,
-        "- **CPU:** `{}`{sku_desc} · `{}` vCPU{cores_extra}{hv}",
-        escape_code(&report.hardware.cpu_model),
-        report.hardware.logical_cpus,
-    );
+    // Runner Hardware Identity & Visual Capacity Gauges.
+    render_hardware_and_gauges(&mut out, report, &kpi);
 
-    let img_extra = match (
-        report.run_context.runner_image_os.as_deref(),
-        report.run_context.runner_image_version.as_deref(),
-    ) {
-        (Some(os), Some(ver)) => format!(" (`{}` / `{}`)", escape_code(os), escape_code(ver)),
-        (Some(os), None) => format!(" (`{}`)", escape_code(os)),
-        _ => String::new(),
-    };
-    let _ = writeln!(
-        out,
-        "- **Kernel & Image:** `{}`{img_extra} · PSI: `{}` · `overlay`: `{}` · `erofs`: `{}`",
-        escape_code(&report.hardware.kernel_release),
-        yes_no_on_off(report.hardware.psi_available, "on", "off"),
-        yes_no_on_off(report.hardware.overlay_loaded, "yes", "no"),
-        yes_no_on_off(report.hardware.erofs_loaded, "yes", "no"),
-    );
-
-    let storage_line = format_storage_identity(report);
-    if !storage_line.is_empty() {
-        let _ = writeln!(out, "- **Storage:** {storage_line}");
-    }
-    let _ = writeln!(
-        out,
-        "- **Step Timing Source:** `{}` · **Telemetry:** `{}`",
-        step_source_label(report.run_context.step_name_source),
-        telemetry_level_label(report.telemetry_level),
-    );
-    let cpu_peak_pct = if report.hardware.logical_cpus > 0 {
-        (kpi.p95_active_cores / f64::from(report.hardware.logical_cpus) * 100.0).clamp(0.0, 100.0)
-    } else {
-        0.0
-    };
-    let ram_peak_pct = if report.hardware.mem_total_mib > 0 {
-        (kpi.peak_mem_mib as f64 / report.hardware.mem_total_mib as f64 * 100.0).clamp(0.0, 100.0)
-    } else {
-        0.0
-    };
-    let disk_peak_pct = report
-        .storage
-        .mounts
-        .iter()
-        .find(|m| m.path == "/" && m.total_mib > 0)
-        .map_or(0.0, |m| {
-            (m.total_mib.saturating_sub(m.min_avail_mib) as f64 / m.total_mib as f64 * 100.0)
-                .clamp(0.0, 100.0)
-        });
-    let _ = writeln!(
-        out,
-        "- **Peak Utilization:** `{cpu_peak_pct:.0}%` CPU · `{ram_peak_pct:.0}%` RAM · `{disk_peak_pct:.0}%` Disk (`/`)"
-    );
-
-    // Findings
+    // Actionable Findings.
     if !report.findings.is_empty() {
         let _ = writeln!(out, "\n### Top Actionable Findings\n");
         for f in &report.findings {
@@ -165,170 +97,18 @@ pub fn render_markdown_summary(report: &XrayReport, title: Option<&str>) -> Stri
         }
     }
 
-    // Stage Footprint & Amdahl Breakdown
-    if let Some(ref amdahl) = report.amdahl {
-        if !amdahl.buckets.is_empty() {
-            let _ = writeln!(
-                out,
-                "### Stage Footprint & Amdahl Breakdown (\"0.0s Ceiling\")\n"
-            );
-            let _ = writeln!(
-                out,
-                "| Stage | Duration | Share | 0.0s Ceiling | CPU (Avg · Core-s) | Peak RAM (+Δ) | Storage Δ (R / W) | Net (RX / TX) |"
-            );
-            let _ = writeln!(
-                out,
-                "| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |"
-            );
-            for b in &amdahl.buckets {
-                let ceiling = b
-                    .zero_ceiling_speedup
-                    .map_or_else(|| "—".to_string(), |x| format!("{x:.2}x"));
-                let ceiling_cell = if matches!(
-                    b.bucket,
-                    PhaseBucket::CacheRestore
-                        | PhaseBucket::CacheSave
-                        | PhaseBucket::CacheLifecycle
-                ) {
-                    format!("**`{ceiling}`**")
-                } else {
-                    format!("`{ceiling}`")
-                };
-                let _ = writeln!(
-                    out,
-                    "| {} | `{:.1}s` | `{:.1}%` | {ceiling_cell} | `{:.2}` · `{:.1}s` | `{}` (`{}`) | `{}` (`{}` / `{}`) | `{}` / `{}` |",
-                    escape_table_cell(&b.label),
-                    b.duration_ms as f64 / 1000.0,
-                    b.fraction * 100.0,
-                    b.avg_active_cores,
-                    b.cpu_core_seconds,
-                    fmt_mib(b.peak_mem_used_mib),
-                    fmt_signed_mib(b.peak_mem_delta_mib),
-                    fmt_signed_mib(b.disk_space_delta_mib),
-                    fmt_mib_f(b.disk_read_mib),
-                    fmt_mib_f(b.disk_write_mib),
-                    fmt_mib_f(b.net_rx_mib),
-                    fmt_mib_f(b.net_tx_mib),
-                );
-            }
-            out.push('\n');
-        }
-    }
+    // Visual Stage & Execution Graphs (directly visible, not hidden in <details>).
+    render_visual_graphs(&mut out, report);
 
-    // Vital Sign Timeline
-    let _ = writeln!(
-        out,
-        "### Job-Wide Vital Sign Timeline (`1s` buckets downsampled to `{SPARK_BINS}` bins)\n"
-    );
-    if report.samples.is_empty() {
-        let _ = writeln!(out, "_No 1 Hz samples captured._\n");
-    } else {
-        let cpu_vals: Vec<f64> = report.samples.iter().map(|s| s.active_cores).collect();
-        let ram_vals: Vec<f64> = report
-            .samples
-            .iter()
-            .map(|s| s.mem_used_mib as f64)
-            .collect();
-        let base_avail = report.samples[0]
-            .workspace_avail_mib
-            .unwrap_or(report.samples[0].root_avail_mib);
-        let space_delta_vals: Vec<f64> = report
-            .samples
-            .iter()
-            .map(|s| {
-                let avail = s.workspace_avail_mib.unwrap_or(s.root_avail_mib);
-                (base_avail as i64 - avail as i64).max(0) as f64
-            })
-            .collect();
-        let psi_vals: Vec<f64> = report
-            .samples
-            .iter()
-            .map(|s| s.psi_mem_full_pct.unwrap_or(0.0))
-            .collect();
-        let disk_vals: Vec<f64> = report
-            .samples
-            .iter()
-            .map(|s| (s.disk_read_kib_s.saturating_add(s.disk_write_kib_s)) as f64 / 1024.0)
-            .collect();
-        let net_vals: Vec<f64> = report
-            .samples
-            .iter()
-            .map(|s| (s.net_rx_kib_s.saturating_add(s.net_tx_kib_s)) as f64 / 1024.0)
-            .collect();
-
-        let max_cpu = max_f(&cpu_vals);
-        let max_ram = max_f(&ram_vals);
-        let max_space = max_f(&space_delta_vals);
-        let min_avail_disk = report
-            .samples
-            .iter()
-            .map(|s| s.workspace_avail_mib.unwrap_or(s.root_avail_mib))
-            .min()
-            .unwrap_or(base_avail);
-        let max_psi = max_f(&psi_vals);
-        let max_disk = max_f(&disk_vals);
-        let max_net = max_f(&net_vals);
-        let (ribbon, legend) = build_stage_ribbon(report, SPARK_BINS.min(report.samples.len()));
-        let bins_w = ribbon.chars().count();
-        let mid_s = fmt_duration_short(report.run_context.job_duration_ms / 2);
-        let end_s = fmt_duration_short(report.run_context.job_duration_ms);
-        let axis = format_time_axis(bins_w, &mid_s, &end_s);
-
-        let _ = writeln!(out, "```text");
-        if !ribbon.is_empty() {
-            let _ = writeln!(out, "STAGE {ribbon}   ({legend})");
-            let _ = writeln!(out, "      {axis}");
-        }
-        let _ = writeln!(
-            out,
-            "CPU   {}   (max {:.2} / {:.1} cores)",
-            sparkline(&cpu_vals, f64::from(report.hardware.logical_cpus.max(1))),
-            max_cpu,
-            f64::from(report.hardware.logical_cpus),
-        );
-        let _ = writeln!(
-            out,
-            "RAM   {}   (peak {} / {})",
-            sparkline(&ram_vals, report.hardware.mem_total_mib.max(1) as f64),
-            fmt_mib(max_ram as u64),
-            fmt_mib(report.hardware.mem_total_mib),
-        );
-        let _ = writeln!(
-            out,
-            "SPACE {}   (peak +{} / min {} free)",
-            sparkline(&space_delta_vals, max_space.max(64.0)),
-            fmt_mib(max_space as u64),
-            fmt_mib(min_avail_disk),
-        );
-        let _ = writeln!(
-            out,
-            "PSI   {}   (mem full max {:.1}%)",
-            sparkline(&psi_vals, max_psi.max(10.0)),
-            max_psi,
-        );
-        let _ = writeln!(
-            out,
-            "DISK  {}   (peak {:.1} MiB/s)",
-            sparkline(&disk_vals, max_disk.max(1.0)),
-            max_disk,
-        );
-        let _ = writeln!(
-            out,
-            "NET   {}   (peak {:.1} MiB/s)",
-            sparkline(&net_vals, max_net.max(1.0)),
-            max_net,
-        );
-        let _ = writeln!(out, "```\n");
-    }
-
-    // Per-Step Resource X-Ray Table
+    // Compact Visual Tables.
+    render_stage_table(&mut out, report);
     if !report.steps.is_empty() {
         render_steps_table(&mut out, &report.steps, report.hardware.logical_cpus);
     }
 
-    // Collapsible details sections (bounded by hard size cap).
+    // Collapsible Deep-Dive Drill-Downs.
     let mut details = String::new();
-    render_mermaid_charts_details(&mut details, report);
+    render_ascii_sparklines_details(&mut details, report);
     render_tool_rollups_details(&mut details, report);
     render_process_spans_details(&mut details, report);
     render_storage_and_forensics_details(&mut details, report);
@@ -372,6 +152,536 @@ pub fn render_markdown_summary(report: &XrayReport, title: Option<&str>) -> Stri
     out
 }
 
+fn render_hardware_and_gauges(out: &mut String, report: &XrayReport, kpi: &KpiSummary) {
+    let _ = writeln!(out, "\n### Runner Identity & Capacity Gauges");
+    let sku_desc = if let Some(ref sku_key) = report.hardware.cpu_sku_key {
+        let info = lookup_sku_info(Some(sku_key.as_str()));
+        let tier = info
+            .map(|s| s.class_label)
+            .or(report.hardware.cpu_sku_tier.as_deref())
+            .unwrap_or("unknown");
+        format!(" (`{sku_key}`, **{tier}**)")
+    } else {
+        String::new()
+    };
+    let cores_extra = report
+        .hardware
+        .physical_cores
+        .map_or(String::new(), |c| format!(" (`{c}` cores)"));
+    let hv = report
+        .hardware
+        .hypervisor
+        .as_deref()
+        .map_or(String::new(), |h| format!(" · {}", sanitize_plain(h)));
+    let _ = writeln!(
+        out,
+        "- **CPU:** `{}`{sku_desc} · `{}` vCPU{cores_extra}{hv}",
+        escape_code(&report.hardware.cpu_model),
+        report.hardware.logical_cpus,
+    );
+
+    let img_extra = match (
+        report.run_context.runner_image_os.as_deref(),
+        report.run_context.runner_image_version.as_deref(),
+    ) {
+        (Some(os), Some(ver)) => format!(" (`{}` / `{}`)", escape_code(os), escape_code(ver)),
+        (Some(os), None) => format!(" (`{}`)", escape_code(os)),
+        _ => String::new(),
+    };
+    let _ = writeln!(
+        out,
+        "- **Kernel & Image:** `{}`{img_extra} · PSI: `{}` · `overlay`: `{}` · `erofs`: `{}`",
+        escape_code(&report.hardware.kernel_release),
+        yes_no_on_off(report.hardware.psi_available, "on", "off"),
+        yes_no_on_off(report.hardware.overlay_loaded, "yes", "no"),
+        yes_no_on_off(report.hardware.erofs_loaded, "yes", "no"),
+    );
+    let storage_line = format_storage_identity(report);
+    if !storage_line.is_empty() {
+        let _ = writeln!(out, "- **Storage:** {storage_line}");
+    }
+    let _ = writeln!(
+        out,
+        "- **Step Source:** `{}` · **Telemetry:** `{}`\n",
+        step_source_label(report.run_context.step_name_source),
+        telemetry_level_label(report.telemetry_level),
+    );
+
+    let cpus = f64::from(report.hardware.logical_cpus.max(1));
+    let cpu_peak_pct = (kpi.p95_active_cores / cpus * 100.0).clamp(0.0, 100.0);
+    let ram_peak_pct = if report.hardware.mem_total_mib > 0 {
+        (kpi.peak_mem_mib as f64 / report.hardware.mem_total_mib as f64 * 100.0).clamp(0.0, 100.0)
+    } else {
+        0.0
+    };
+    let (disk_used_mib, disk_total_mib, disk_peak_pct) = report
+        .storage
+        .mounts
+        .iter()
+        .find(|m| m.path == "/" && m.total_mib > 0)
+        .map_or((0, 0, 0.0), |m| {
+            let used = m.total_mib.saturating_sub(m.min_avail_mib);
+            (
+                used,
+                m.total_mib,
+                (used as f64 / m.total_mib as f64 * 100.0).clamp(0.0, 100.0),
+            )
+        });
+
+    let _ = writeln!(out, "| Resource | Peak Utilization | Headroom |");
+    let _ = writeln!(out, "| :--- | :--- | :--- |");
+    let _ = writeln!(
+        out,
+        "| **CPU** | {} `{}` **{cpu_peak_pct:.0}%** | p95 `{:.2}` / `{}` vCPU |",
+        cpu_dot(cpu_peak_pct),
+        render_bar(cpu_peak_pct / 100.0, 10),
+        kpi.p95_active_cores,
+        report.hardware.logical_cpus,
+    );
+    let _ = writeln!(
+        out,
+        "| **RAM** | {} `{}` **{ram_peak_pct:.0}%** | `{}` / `{}` (`{}` min free) |",
+        headroom_dot(ram_peak_pct),
+        render_bar(ram_peak_pct / 100.0, 10),
+        fmt_mib(kpi.peak_mem_mib),
+        fmt_mib(report.hardware.mem_total_mib),
+        fmt_mib(kpi.min_mem_avail_mib),
+    );
+    let _ = writeln!(
+        out,
+        "| **Disk `/`** | {} `{}` **{disk_peak_pct:.0}%** | `{}` / `{}` (`{}` min free) |",
+        headroom_dot(disk_peak_pct),
+        render_bar(disk_peak_pct / 100.0, 10),
+        fmt_mib(disk_used_mib),
+        fmt_mib(disk_total_mib),
+        kpi.min_root_avail_mib
+            .map_or_else(|| "n/a".to_string(), fmt_mib),
+    );
+}
+
+fn render_visual_graphs(out: &mut String, report: &XrayReport) {
+    let amdahl_buckets: Vec<&AmdahlBucket> = report
+        .amdahl
+        .as_ref()
+        .map_or_else(Vec::new, |a| a.buckets.iter().collect());
+    let has_pie = amdahl_buckets
+        .iter()
+        .filter(|b| (b.duration_ms as f64 / 1000.0) >= 0.1)
+        .count()
+        >= 2;
+    let gantt_steps = collect_gantt_steps(&report.steps);
+    let has_stage_bars = amdahl_buckets.len() >= 2;
+    let has_timeline = report.samples.len() >= 2;
+
+    if !has_pie && gantt_steps.is_empty() && !has_stage_bars && !has_timeline {
+        return;
+    }
+
+    let _ = writeln!(out, "\n### Visual Stage & Execution Timeline\n");
+
+    // Chart A: Stage Time Breakdown (Pie).
+    if has_pie {
+        let _ = writeln!(out, "```mermaid");
+        let _ = writeln!(out, "pie showData");
+        let _ = writeln!(out, "    title Stage Wall-Clock Share (seconds)");
+        for b in &amdahl_buckets {
+            let secs = b.duration_ms as f64 / 1000.0;
+            if secs >= 0.1 {
+                let _ = writeln!(
+                    out,
+                    "    \"{}\" : {secs:.1}",
+                    sanitize_pie_label(bucket_short_label(b.bucket))
+                );
+            }
+        }
+        let _ = writeln!(out, "```\n");
+    }
+
+    // Chart B: Job Execution Waterfall (Gantt, color-coded by bottleneck/outcome).
+    if !gantt_steps.is_empty() {
+        let _ = writeln!(out, "```mermaid");
+        let _ = writeln!(out, "gantt");
+        let _ = writeln!(out, "    title Step Execution Waterfall");
+        let _ = writeln!(out, "    dateFormat x");
+        let _ = writeln!(out, "    axisFormat %M:%S");
+        let mut current_section: Option<PhaseBucket> = None;
+        for (idx, s) in gantt_steps.iter().enumerate() {
+            if current_section != Some(s.bucket) {
+                let _ = writeln!(
+                    out,
+                    "    section {}",
+                    sanitize_mermaid_label(bucket_short_label(s.bucket))
+                );
+                current_section = Some(s.bucket);
+            }
+            let tag = gantt_task_tag(s);
+            let safe = sanitize_mermaid_label(&s.name);
+            let end_ms = s.end_ms.max(s.start_ms + 1_000);
+            if tag.is_empty() {
+                let _ = writeln!(out, "    {safe} :s{idx}, {}, {end_ms}", s.start_ms);
+            } else {
+                let _ = writeln!(out, "    {safe} :{tag}, s{idx}, {}, {end_ms}", s.start_ms);
+            }
+        }
+        let _ = writeln!(out, "```");
+        let _ = writeln!(
+            out,
+            "_Waterfall key: `crit` (red) = Memory/PSI, Disk I/O, or failed · `active` (blue) = CPU-saturated · default = Single-core/Net/Wait · `done` (muted) = Light/Cache/Setup._\n"
+        );
+    }
+
+    // Chart C: Stage Footprint Bar Charts.
+    if has_stage_bars {
+        let _ = writeln!(out, "### Stage Footprint Charts\n");
+        let labels = amdahl_buckets
+            .iter()
+            .map(|b| {
+                format!(
+                    "\"{}\"",
+                    sanitize_axis_label(bucket_compact_label(b.bucket))
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+
+        let core_s_vals: Vec<f64> = amdahl_buckets.iter().map(|b| b.cpu_core_seconds).collect();
+        let max_cs = max_f(&core_s_vals).max(1.0);
+        write_xy_chart(
+            out,
+            "Compute Cost by Stage (Core-Seconds)",
+            &labels,
+            "Core-s",
+            0.0,
+            ceil_nice(max_cs),
+            Some(&core_s_vals),
+            None,
+        );
+
+        if report.hardware.mem_total_mib > 0 {
+            let ram_vals: Vec<f64> = amdahl_buckets
+                .iter()
+                .map(|b| b.peak_mem_used_mib as f64 / 1024.0)
+                .collect();
+            let max_ram = (report.hardware.mem_total_mib as f64 / 1024.0)
+                .max(max_f(&ram_vals))
+                .max(1.0);
+            write_xy_chart(
+                out,
+                "Peak Memory Footprint by Stage (GiB)",
+                &labels,
+                "RAM (GiB)",
+                0.0,
+                max_ram.ceil(),
+                Some(&ram_vals),
+                None,
+            );
+        }
+
+        let has_added = amdahl_buckets.iter().any(|b| b.disk_space_delta_mib >= 10);
+        let reclaimed: Vec<(PhaseBucket, i64)> = {
+            let mut r: Vec<_> = amdahl_buckets
+                .iter()
+                .filter(|b| b.disk_space_delta_mib <= -10)
+                .map(|b| (b.bucket, b.disk_space_delta_mib))
+                .collect();
+            r.sort_by_key(|(_, delta)| *delta);
+            r
+        };
+        // Mermaid v11 xychart-beta anchors every bar at y_min instead of 0, so
+        // keep bar charts 0-based and surface reclaimed space separately.
+        if has_added {
+            let added_vals: Vec<f64> = amdahl_buckets
+                .iter()
+                .map(|b| b.disk_space_delta_mib.max(0) as f64)
+                .collect();
+            let max_added = max_f(&added_vals).max(64.0);
+            write_xy_chart(
+                out,
+                "Storage Added by Stage (MiB)",
+                &labels,
+                "Added MiB",
+                0.0,
+                ceil_nice(max_added),
+                Some(&added_vals),
+                None,
+            );
+            if !reclaimed.is_empty() {
+                let parts: Vec<String> = reclaimed
+                    .iter()
+                    .map(|(bucket, delta)| {
+                        format!(
+                            "{} `{}`",
+                            bucket_compact_label(*bucket),
+                            fmt_signed_mib(*delta)
+                        )
+                    })
+                    .collect();
+                let _ = writeln!(out, "_Space reclaimed: {}._\n", parts.join(" · "));
+            }
+        } else if !reclaimed.is_empty() {
+            let freed_vals: Vec<f64> = amdahl_buckets
+                .iter()
+                .map(|b| (-b.disk_space_delta_mib.min(0)) as f64)
+                .collect();
+            let max_freed = max_f(&freed_vals).max(64.0);
+            write_xy_chart(
+                out,
+                "Storage Reclaimed by Stage (MiB)",
+                &labels,
+                "Freed MiB",
+                0.0,
+                ceil_nice(max_freed),
+                Some(&freed_vals),
+                None,
+            );
+        }
+    }
+
+    // Chart D: Resource Curves Over Time (separate single-metric axes).
+    if has_timeline {
+        let _ = writeln!(out, "### Resource Curves Over Time\n");
+        let bins = XY_BINS.min(report.samples.len());
+        let mut x_labels = Vec::with_capacity(bins);
+        let mut cpu_pts = Vec::with_capacity(bins);
+        let mut ram_pts = Vec::with_capacity(bins);
+        let mut space_pts = Vec::with_capacity(bins);
+        let mut disk_io_pts = Vec::with_capacity(bins);
+        let mut net_io_pts = Vec::with_capacity(bins);
+
+        let base_avail = report.samples[0]
+            .workspace_avail_mib
+            .unwrap_or(report.samples[0].root_avail_mib);
+
+        for b in 0..bins {
+            let start = b * report.samples.len() / bins;
+            let end = ((b + 1) * report.samples.len() / bins)
+                .max(start + 1)
+                .min(report.samples.len());
+            let slice = &report.samples[start..end];
+            let n = slice.len() as f64;
+            let t_s = slice[slice.len() - 1].t_ms / 1000;
+            x_labels.push(format!("\"{t_s}s\""));
+            cpu_pts.push(slice.iter().map(|s| s.active_cores).sum::<f64>() / n);
+            ram_pts.push(
+                slice
+                    .iter()
+                    .map(|s| s.mem_used_mib as f64 / 1024.0)
+                    .sum::<f64>()
+                    / n,
+            );
+            let avg_avail = slice
+                .iter()
+                .map(|s| s.workspace_avail_mib.unwrap_or(s.root_avail_mib) as f64)
+                .sum::<f64>()
+                / n;
+            space_pts.push((base_avail as f64 - avg_avail).max(0.0));
+            disk_io_pts.push(
+                slice
+                    .iter()
+                    .map(|s| (s.disk_read_kib_s.saturating_add(s.disk_write_kib_s)) as f64 / 1024.0)
+                    .sum::<f64>()
+                    / n,
+            );
+            net_io_pts.push(
+                slice
+                    .iter()
+                    .map(|s| (s.net_rx_kib_s.saturating_add(s.net_tx_kib_s)) as f64 / 1024.0)
+                    .sum::<f64>()
+                    / n,
+            );
+        }
+
+        let x_joined = x_labels.join(", ");
+        let max_cpu = f64::from(report.hardware.logical_cpus.max(1)).max(max_f(&cpu_pts));
+        write_xy_chart(
+            out,
+            "CPU Active Cores Over Time",
+            &x_joined,
+            "Cores",
+            0.0,
+            max_cpu.ceil(),
+            Some(&cpu_pts),
+            Some(&cpu_pts),
+        );
+
+        let max_ram = (report.hardware.mem_total_mib as f64 / 1024.0)
+            .max(max_f(&ram_pts))
+            .max(1.0);
+        write_xy_chart(
+            out,
+            "Memory Used Over Time (GiB)",
+            &x_joined,
+            "GiB",
+            0.0,
+            max_ram.ceil(),
+            Some(&ram_pts),
+            Some(&ram_pts),
+        );
+
+        let max_space = max_f(&space_pts);
+        if max_space >= 10.0 {
+            write_xy_chart(
+                out,
+                "Workspace Storage Growth Over Time (+Δ MiB)",
+                &x_joined,
+                "Added MiB",
+                0.0,
+                ceil_nice(max_space),
+                Some(&space_pts),
+                Some(&space_pts),
+            );
+        }
+
+        let max_io = max_f(&disk_io_pts).max(max_f(&net_io_pts));
+        if max_io >= 1.0 {
+            write_xy_chart(
+                out,
+                "Disk I/O & Net Throughput (MiB/s)",
+                &x_joined,
+                "MiB/s",
+                0.0,
+                ceil_nice(max_io),
+                Some(&disk_io_pts),
+                Some(&net_io_pts),
+            );
+            let _ = writeln!(out, "_Bars = Disk R+W · Line = Net RX+TX._\n");
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_xy_chart(
+    out: &mut String,
+    title: &str,
+    x_labels: &str,
+    y_label: &str,
+    y_min: f64,
+    y_max: f64,
+    bars: Option<&[f64]>,
+    line: Option<&[f64]>,
+) {
+    let safe_max = if y_max <= y_min { y_min + 1.0 } else { y_max };
+    let _ = writeln!(out, "```mermaid");
+    let _ = writeln!(out, "xychart-beta");
+    let _ = writeln!(out, "    title \"{}\"", sanitize_pie_label(title));
+    let _ = writeln!(out, "    x-axis [{x_labels}]");
+    let _ = writeln!(
+        out,
+        "    y-axis \"{}\" {y_min:.0} --> {safe_max:.0}",
+        sanitize_pie_label(y_label)
+    );
+    if let Some(vals) = bars {
+        let _ = writeln!(out, "    bar [{}]", fmt_series(vals));
+    }
+    if let Some(vals) = line {
+        let _ = writeln!(out, "    line [{}]", fmt_series(vals));
+    }
+    let _ = writeln!(out, "```\n");
+}
+
+fn fmt_series(vals: &[f64]) -> String {
+    vals.iter()
+        .map(|v| {
+            if v.abs() >= 100.0 {
+                format!("{v:.0}")
+            } else {
+                format!("{v:.2}")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn collect_gantt_steps(steps: &[StepSummary]) -> Vec<&StepSummary> {
+    let mut s: Vec<&StepSummary> = steps
+        .iter()
+        .filter(|s| !s.skipped && s.duration_ms >= 1_000)
+        .collect();
+    if s.len() > 20 {
+        s.sort_by_key(|x| std::cmp::Reverse(x.duration_ms));
+        s.truncate(20);
+        s.sort_by_key(|x| (x.start_ms, x.index));
+    }
+    s
+}
+
+fn gantt_task_tag(s: &StepSummary) -> &'static str {
+    if s.conclusion
+        .as_deref()
+        .is_some_and(|c| c.eq_ignore_ascii_case("failure"))
+    {
+        return "crit";
+    }
+    match s.bottleneck_badge {
+        BottleneckBadge::MemoryPsiPressure | BottleneckBadge::DiskIoBound => "crit",
+        BottleneckBadge::CpuSaturatedMulti => "active",
+        BottleneckBadge::BalancedLight => "done",
+        BottleneckBadge::SingleCoreBound
+        | BottleneckBadge::NetworkMirrorBound
+        | BottleneckBadge::IdleExternalWait => "",
+        BottleneckBadge::None => {
+            if matches!(
+                s.bucket,
+                PhaseBucket::CacheRestore
+                    | PhaseBucket::CacheSave
+                    | PhaseBucket::CacheLifecycle
+                    | PhaseBucket::Setup
+                    | PhaseBucket::PostCleanup
+            ) {
+                "done"
+            } else {
+                ""
+            }
+        }
+    }
+}
+
+fn render_stage_table(out: &mut String, report: &XrayReport) {
+    let Some(ref amdahl) = report.amdahl else {
+        return;
+    };
+    if amdahl.buckets.is_empty() {
+        return;
+    }
+    let _ = writeln!(out, "### Stage Footprint & Amdahl Breakdown\n");
+    let _ = writeln!(
+        out,
+        "| Stage | Time & Share | 0.0s Ceiling | CPU (Avg · Core-s) | Peak RAM (+Δ) | Storage Δ (R / W) | Net (RX / TX) |"
+    );
+    let _ = writeln!(out, "| :--- | :--- | ---: | ---: | ---: | ---: | ---: |");
+    for b in &amdahl.buckets {
+        let ceiling = b
+            .zero_ceiling_speedup
+            .map_or_else(|| "—".to_string(), |x| format!("{x:.2}x"));
+        let ceiling_cell = if matches!(
+            b.bucket,
+            PhaseBucket::CacheRestore | PhaseBucket::CacheSave | PhaseBucket::CacheLifecycle
+        ) {
+            format!("**`{ceiling}`**")
+        } else {
+            format!("`{ceiling}`")
+        };
+        let _ = writeln!(
+            out,
+            "| {} | `{}` `{:.1}s` (`{:.0}%`) | {ceiling_cell} | `{:.2}` · `{:.1}s` | `{}` (`{}`) | `{}` (`{}` / `{}`) | `{}` / `{}` |",
+            escape_table_cell(&b.label),
+            render_bar(b.fraction, 8),
+            b.duration_ms as f64 / 1000.0,
+            b.fraction * 100.0,
+            b.avg_active_cores,
+            b.cpu_core_seconds,
+            fmt_mib(b.peak_mem_used_mib),
+            fmt_signed_mib(b.peak_mem_delta_mib),
+            fmt_signed_mib(b.disk_space_delta_mib),
+            fmt_mib_f(b.disk_read_mib),
+            fmt_mib_f(b.disk_write_mib),
+            fmt_mib_f(b.net_rx_mib),
+            fmt_mib_f(b.net_tx_mib),
+        );
+    }
+    out.push('\n');
+}
+
 fn is_trivial_step(s: &StepSummary) -> bool {
     if s.skipped {
         return true;
@@ -388,7 +698,7 @@ fn is_trivial_step(s: &StepSummary) -> bool {
         && s.peak_mem_delta_mib.abs() < 64
 }
 
-fn render_steps_table(out: &mut String, steps: &[StepSummary], _logical_cpus: u32) {
+fn render_steps_table(out: &mut String, steps: &[StepSummary], logical_cpus: u32) {
     let mut meaningful = Vec::with_capacity(steps.len());
     let mut noise_count = 0usize;
     for s in steps {
@@ -406,14 +716,15 @@ fn render_steps_table(out: &mut String, steps: &[StepSummary], _logical_cpus: u3
         return;
     }
 
+    let cpus = f64::from(logical_cpus.max(1));
     let _ = writeln!(out, "### Per-Step Resource X-Ray\n");
     let _ = writeln!(
         out,
-        "| # | Step | Stage | Duration | CPU (Avg · Core-s) | Peak RAM (+Δ) | Storage Δ (R / W) | Net (RX / TX) | Bottleneck |"
+        "| # | Step | Stage | Duration | CPU Utilization | Peak RAM (+Δ) | Storage Δ (R / W) | Net (RX / TX) | Bottleneck |"
     );
     let _ = writeln!(
         out,
-        "| ---: | :--- | :--- | ---: | ---: | ---: | ---: | ---: | :--- |"
+        "| ---: | :--- | :--- | ---: | :--- | ---: | ---: | ---: | :--- |"
     );
 
     let (display_steps, omitted_count, omitted_ms): (Vec<&StepSummary>, usize, u64) =
@@ -437,18 +748,14 @@ fn render_steps_table(out: &mut String, steps: &[StepSummary], _logical_cpus: u3
 
     for s in display_steps {
         let num = s.api_step_number.unwrap_or((s.index + 1) as u32);
-        let badge = badge_display_label(s.bottleneck_badge);
-        let badge_cell = if badge == "—" {
-            "—".to_string()
-        } else {
-            format!("`{badge}`")
-        };
+        let badge_cell = visual_badge_label(s.bottleneck_badge);
         let _ = writeln!(
             out,
-            "| {num} | {} | {} | `{:.1}s` | `{:.2}` · `{:.1}s` | `{}` (`{}`) | `{}` (`{}` / `{}`) | `{}` / `{}` | {badge_cell} |",
+            "| {num} | {} | {} | `{:.1}s` | `{}` `{:.2}` (`{:.1}s`) | `{}` (`{}`) | `{}` (`{}` / `{}`) | `{}` / `{}` | {badge_cell} |",
             escape_table_cell(&s.name),
             bucket_short_label(s.bucket),
             s.duration_ms as f64 / 1000.0,
+            render_bar(s.avg_active_cores / cpus, 6),
             s.avg_active_cores,
             s.cpu_core_seconds,
             fmt_mib(s.peak_mem_used_mib),
@@ -474,106 +781,146 @@ fn render_steps_table(out: &mut String, steps: &[StepSummary], _logical_cpus: u3
     out.push('\n');
 }
 
-fn render_mermaid_charts_details(out: &mut String, report: &XrayReport) {
-    let has_xy = report.samples.len() >= 2;
-    let gantt_steps: Vec<&StepSummary> = {
-        let mut s: Vec<&StepSummary> = report
-            .steps
-            .iter()
-            .filter(|s| !s.skipped && s.duration_ms >= 1_000)
-            .collect();
-        if s.len() > 20 {
-            s.sort_by_key(|x| std::cmp::Reverse(x.duration_ms));
-            s.truncate(20);
-            s.sort_by_key(|x| (x.start_ms, x.index));
-        }
-        s
-    };
-    if !has_xy && gantt_steps.is_empty() {
+fn render_ascii_sparklines_details(out: &mut String, report: &XrayReport) {
+    if report.samples.is_empty() {
         return;
     }
+    let cpu_vals: Vec<f64> = report.samples.iter().map(|s| s.active_cores).collect();
+    let ram_vals: Vec<f64> = report
+        .samples
+        .iter()
+        .map(|s| s.mem_used_mib as f64)
+        .collect();
+    let base_avail = report.samples[0]
+        .workspace_avail_mib
+        .unwrap_or(report.samples[0].root_avail_mib);
+    let space_delta_vals: Vec<f64> = report
+        .samples
+        .iter()
+        .map(|s| {
+            let avail = s.workspace_avail_mib.unwrap_or(s.root_avail_mib);
+            (base_avail as i64 - avail as i64).max(0) as f64
+        })
+        .collect();
+    let psi_vals: Vec<f64> = report
+        .samples
+        .iter()
+        .map(|s| s.psi_mem_full_pct.unwrap_or(0.0))
+        .collect();
+    let disk_vals: Vec<f64> = report
+        .samples
+        .iter()
+        .map(|s| (s.disk_read_kib_s.saturating_add(s.disk_write_kib_s)) as f64 / 1024.0)
+        .collect();
+    let net_vals: Vec<f64> = report
+        .samples
+        .iter()
+        .map(|s| (s.net_rx_kib_s.saturating_add(s.net_tx_kib_s)) as f64 / 1024.0)
+        .collect();
+
+    let max_cpu = max_f(&cpu_vals);
+    let max_ram = max_f(&ram_vals);
+    let max_space = max_f(&space_delta_vals);
+    let min_avail_disk = report
+        .samples
+        .iter()
+        .map(|s| s.workspace_avail_mib.unwrap_or(s.root_avail_mib))
+        .min()
+        .unwrap_or(base_avail);
+    let max_psi = max_f(&psi_vals);
+    let max_disk = max_f(&disk_vals);
+    let max_net = max_f(&net_vals);
+    let (ribbon, legend) = build_stage_ribbon(report, SPARK_BINS.min(report.samples.len()));
+    let bins_w = ribbon.chars().count();
+    let mid_s = fmt_duration_short(report.run_context.job_duration_ms / 2);
+    let end_s = fmt_duration_short(report.run_context.job_duration_ms);
+    let axis = format_time_axis(bins_w, &mid_s, &end_s);
 
     let _ = writeln!(out, "<details>");
-    let _ = writeln!(out, "<summary>Interactive Charts (Mermaid)</summary>\n");
-
-    if has_xy {
-        let bins = 20usize.min(report.samples.len());
-        let mut labels = Vec::with_capacity(bins);
-        let mut cpu_pts = Vec::with_capacity(bins);
-        let mut ram_pts = Vec::with_capacity(bins);
-        for b in 0..bins {
-            let start = b * report.samples.len() / bins;
-            let end = ((b + 1) * report.samples.len() / bins)
-                .max(start + 1)
-                .min(report.samples.len());
-            let slice = &report.samples[start..end];
-            let avg_cpu = slice.iter().map(|x| x.active_cores).sum::<f64>() / slice.len() as f64;
-            let avg_ram_gib = slice
-                .iter()
-                .map(|x| x.mem_used_mib as f64 / 1024.0)
-                .sum::<f64>()
-                / slice.len() as f64;
-            let t_s = slice[slice.len() - 1].t_ms / 1000;
-            labels.push(format!("\"{t_s}s\""));
-            cpu_pts.push(format!("{avg_cpu:.2}"));
-            ram_pts.push(format!("{avg_ram_gib:.2}"));
-        }
-        let max_y = f64::from(report.hardware.logical_cpus.max(1))
-            .max(report.hardware.mem_total_mib as f64 / 1024.0);
-        let _ = writeln!(out, "```mermaid");
-        let _ = writeln!(out, "xychart-beta");
-        let _ = writeln!(out, "    title \"Active Cores & RAM (GiB)\"");
-        let _ = writeln!(out, "    x-axis [{}]", labels.join(", "));
-        let _ = writeln!(out, "    y-axis \"Cores / GiB\" 0 --> {:.0}", max_y.ceil());
-        let _ = writeln!(out, "    line [{}]", cpu_pts.join(", "));
-        let _ = writeln!(out, "    line [{}]", ram_pts.join(", "));
-        let _ = writeln!(out, "```\n");
+    let _ = writeln!(
+        out,
+        "<summary>Compact ASCII Vital Sign Sparklines ({} × 1s)</summary>\n",
+        report.samples.len()
+    );
+    let _ = writeln!(out, "```text");
+    if !ribbon.is_empty() {
+        let _ = writeln!(out, "STAGE {ribbon}   ({legend})");
+        let _ = writeln!(out, "      {axis}");
     }
-
-    if !gantt_steps.is_empty() {
-        let _ = writeln!(out, "```mermaid");
-        let _ = writeln!(out, "gantt");
-        let _ = writeln!(out, "    title Step Timeline");
-        let _ = writeln!(out, "    dateFormat x");
-        let _ = writeln!(out, "    axisFormat %M:%S");
-        for (idx, s) in gantt_steps.iter().enumerate() {
-            let safe = sanitize_mermaid_label(&s.name);
-            let _ = writeln!(
-                out,
-                "    {safe} :s{idx}, {}, {}",
-                s.start_ms,
-                s.end_ms.max(s.start_ms + 1000)
-            );
-        }
-        let _ = writeln!(out, "```\n");
-    }
-
-    let _ = writeln!(out, "</details>\n");
+    let _ = writeln!(
+        out,
+        "CPU   {}   (max {:.2} / {:.1} cores)",
+        sparkline(&cpu_vals, f64::from(report.hardware.logical_cpus.max(1))),
+        max_cpu,
+        f64::from(report.hardware.logical_cpus),
+    );
+    let _ = writeln!(
+        out,
+        "RAM   {}   (peak {} / {})",
+        sparkline(&ram_vals, report.hardware.mem_total_mib.max(1) as f64),
+        fmt_mib(max_ram as u64),
+        fmt_mib(report.hardware.mem_total_mib),
+    );
+    let _ = writeln!(
+        out,
+        "SPACE {}   (peak +{} / min {} free)",
+        sparkline(&space_delta_vals, max_space.max(64.0)),
+        fmt_mib(max_space as u64),
+        fmt_mib(min_avail_disk),
+    );
+    let _ = writeln!(
+        out,
+        "PSI   {}   (mem full max {:.1}%)",
+        sparkline(&psi_vals, max_psi.max(10.0)),
+        max_psi,
+    );
+    let _ = writeln!(
+        out,
+        "DISK  {}   (peak {:.1} MiB/s)",
+        sparkline(&disk_vals, max_disk.max(1.0)),
+        max_disk,
+    );
+    let _ = writeln!(
+        out,
+        "NET   {}   (peak {:.1} MiB/s)",
+        sparkline(&net_vals, max_net.max(1.0)),
+        max_net,
+    );
+    let _ = writeln!(out, "```\n\n</details>\n");
 }
 
 fn render_tool_rollups_details(out: &mut String, report: &XrayReport) {
     if report.tool_rollups.is_empty() {
         return;
     }
+    let top_cpu = report
+        .tool_rollups
+        .iter()
+        .map(|t| t.total_cpu_ms)
+        .max()
+        .unwrap_or(1)
+        .max(1) as f64;
     let _ = writeln!(out, "<details>");
     let _ = writeln!(
         out,
         "<summary>Top Tools by Step ({} grouped tool entries)</summary>\n",
         report.tool_rollups.len()
     );
-    let _ = writeln!(out, "| Step | Tool | CPU Time | Peak RSS | Disk R / W |");
-    let _ = writeln!(out, "| :--- | :--- | ---: | ---: | ---: |");
+    let _ = writeln!(out, "| Step | Tool | CPU Share | Peak RSS | Disk R / W |");
+    let _ = writeln!(out, "| :--- | :--- | :--- | ---: | ---: |");
     for t in report.tool_rollups.iter().take(25) {
         let step_name = t
             .step_index
             .and_then(|idx| report.steps.iter().find(|s| s.index == idx))
             .map_or("—", |s| s.name.as_str());
+        let frac = t.total_cpu_ms as f64 / top_cpu;
         let _ = writeln!(
             out,
-            "| {} | `{}` (×{}) | `{:.1}s` | `{}` | `{}` / `{}` |",
+            "| {} | `{}` (×{}) | `{}` `{:.1}s` | `{}` | `{}` / `{}` |",
             escape_table_cell(step_name),
             escape_code(&t.comm),
             t.invocations,
+            render_bar(frac, 6),
             t.total_cpu_ms as f64 / 1000.0,
             fmt_mib(t.peak_rss_mib),
             fmt_mib_f(t.total_read_mib),
@@ -684,6 +1031,7 @@ fn render_storage_and_forensics_details(out: &mut String, report: &XrayReport) {
 struct KpiSummary {
     avg_active_cores: f64,
     p95_active_cores: f64,
+    core_seconds: f64,
     peak_mem_mib: u64,
     min_mem_avail_mib: u64,
     disk_read_mib: f64,
@@ -696,13 +1044,14 @@ struct KpiSummary {
 fn compute_kpi(report: &XrayReport) -> KpiSummary {
     let interval_s = report.collector_meta.sample_interval_ms.max(1) as f64 / 1000.0;
     let mut cpu_vals: Vec<f64> = report.samples.iter().map(|s| s.active_cores).collect();
-    let (avg_active_cores, p95_active_cores) = if cpu_vals.is_empty() {
-        (0.0, 0.0)
+    let (avg_active_cores, p95_active_cores, core_seconds) = if cpu_vals.is_empty() {
+        (0.0, 0.0, 0.0)
     } else {
-        let avg = cpu_vals.iter().sum::<f64>() / cpu_vals.len() as f64;
+        let sum = cpu_vals.iter().sum::<f64>();
+        let avg = sum / cpu_vals.len() as f64;
         cpu_vals.sort_by(f64::total_cmp);
         let idx = ((cpu_vals.len() * 95).div_ceil(100)).saturating_sub(1);
-        (avg, cpu_vals[idx])
+        (avg, cpu_vals[idx], sum * interval_s)
     };
     let peak_mem_mib = report
         .samples
@@ -746,6 +1095,7 @@ fn compute_kpi(report: &XrayReport) -> KpiSummary {
     KpiSummary {
         avg_active_cores,
         p95_active_cores,
+        core_seconds,
         peak_mem_mib,
         min_mem_avail_mib,
         disk_read_mib,
@@ -753,6 +1103,56 @@ fn compute_kpi(report: &XrayReport) -> KpiSummary {
         net_rx_mib,
         net_tx_mib,
         min_root_avail_mib,
+    }
+}
+
+const fn visual_badge_label(b: BottleneckBadge) -> &'static str {
+    match b {
+        BottleneckBadge::MemoryPsiPressure => "🧠 Memory/PSI",
+        BottleneckBadge::DiskIoBound => "💾 Disk I/O",
+        BottleneckBadge::CpuSaturatedMulti => "🔥 CPU-Saturated",
+        BottleneckBadge::SingleCoreBound => "🐌 Single-Core",
+        BottleneckBadge::NetworkMirrorBound => "🌐 Network",
+        BottleneckBadge::IdleExternalWait => "⏸️ Idle Wait",
+        BottleneckBadge::BalancedLight => "✅ Light",
+        BottleneckBadge::None => "—",
+    }
+}
+
+const fn bucket_compact_label(b: PhaseBucket) -> &'static str {
+    match b {
+        PhaseBucket::Setup => "Setup",
+        PhaseBucket::Checkout => "Checkout",
+        PhaseBucket::OsToolchain => "OS/Tools",
+        PhaseBucket::CacheRestore => "Cache R",
+        PhaseBucket::CacheSave => "Cache S",
+        PhaseBucket::CacheLifecycle => "Cache",
+        PhaseBucket::Dependencies => "Deps",
+        PhaseBucket::Build => "Build",
+        PhaseBucket::LintTypecheck => "Lint",
+        PhaseBucket::Test => "Test",
+        PhaseBucket::PostCleanup => "Cleanup",
+        PhaseBucket::Other => "Other",
+    }
+}
+
+const fn cpu_dot(pct: f64) -> &'static str {
+    if pct >= 75.0 {
+        "🔥"
+    } else if pct >= 40.0 {
+        "🟢"
+    } else {
+        "🟡"
+    }
+}
+
+const fn headroom_dot(pct: f64) -> &'static str {
+    if pct >= 85.0 {
+        "🔴"
+    } else if pct >= 65.0 {
+        "🟡"
+    } else {
+        "🟢"
     }
 }
 
@@ -814,6 +1214,30 @@ fn fmt_finding_counts(report: &XrayReport) -> String {
         parts.push(format!("{info} info"));
     }
     parts.join(" · ")
+}
+
+fn render_bar(fraction: f64, width: usize) -> String {
+    let clamped = fraction.clamp(0.0, 1.0);
+    let filled = (clamped * width as f64).round() as usize;
+    let mut s = String::with_capacity(width * 3);
+    for i in 0..width {
+        s.push(if i < filled { '█' } else { '░' });
+    }
+    s
+}
+
+fn ceil_nice(val: f64) -> f64 {
+    if val <= 5.0 {
+        val.ceil().max(1.0)
+    } else if val <= 50.0 {
+        (val / 5.0).ceil() * 5.0
+    } else if val <= 200.0 {
+        (val / 25.0).ceil() * 25.0
+    } else if val <= 1000.0 {
+        (val / 100.0).ceil() * 100.0
+    } else {
+        (val / 250.0).ceil() * 250.0
+    }
 }
 
 fn build_stage_ribbon(report: &XrayReport, bins: usize) -> (String, String) {
@@ -885,19 +1309,32 @@ fn fmt_signed_mib(mib: i64) -> String {
 
 fn sanitize_mermaid_label(raw: &str) -> String {
     let cleaned = sanitize_plain(raw).replace(
-        [':', ';', '"', '\'', '#', '`', '(', ')', '[', ']', '<', '>'],
+        [
+            ':', ';', ',', '"', '\'', '#', '`', '(', ')', '[', ']', '<', '>',
+        ],
         " ",
     );
     let collapsed = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
-    let mut s = if collapsed.is_empty() {
+    let s = if collapsed.is_empty() {
         "step".to_string()
     } else {
         collapsed
     };
-    if s.len() > 36 {
-        s.truncate(36);
+    s.chars().take(34).collect()
+}
+
+fn sanitize_pie_label(raw: &str) -> String {
+    let cleaned = sanitize_plain(raw).replace(['"', '\\', '<', '>', '\n', '\r'], " ");
+    let collapsed = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.is_empty() {
+        "item".to_string()
+    } else {
+        collapsed.chars().take(60).collect()
     }
-    s
+}
+
+fn sanitize_axis_label(raw: &str) -> String {
+    sanitize_pie_label(raw).chars().take(12).collect()
 }
 
 fn sparkline(values: &[f64], scale_max: f64) -> String {

@@ -70,6 +70,8 @@ pub fn classify_bottleneck_badge(step: &StepSummary, logical_cpus: u32) -> Bottl
                 | PhaseBucket::Dependencies
                 | PhaseBucket::Checkout
                 | PhaseBucket::CacheLifecycle
+                | PhaseBucket::CacheRestore
+                | PhaseBucket::CacheSave
         ) && step.avg_active_cores < 0.75
             && step.net_rx_mib >= 20.0)
     {
