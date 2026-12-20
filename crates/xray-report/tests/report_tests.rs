@@ -1416,17 +1416,34 @@ fn runner_provider_detection_and_provider_mismatch_diff() {
         ("ubuntu-24.04-arm", "github-hosted"),
     ];
     for (label, expected) in label_cases {
+        let env = if label == "ubuntu-24.04-arm" {
+            Some("github-hosted")
+        } else {
+            Some("self-hosted")
+        };
         let det = detect_runner_provider(&ProviderDetectInput {
             annotations: &empty_ann,
             runner_labels: &[label.to_string()],
             provider_env_hints: &[],
             runner_name: None,
-            runner_environment: Some("self-hosted"),
+            runner_environment: env,
             hardware: &hw_azure,
         })
         .unwrap();
         assert_eq!(det.provider, expected, "label={label}");
     }
+
+    // Self-hosted env with a custom `ubuntu-*` label must NOT misclassify as github-hosted.
+    let det_self_ubuntu = detect_runner_provider(&ProviderDetectInput {
+        annotations: &empty_ann,
+        runner_labels: &["ubuntu-24.04".to_string()],
+        provider_env_hints: &[],
+        runner_name: Some("i-0abcdef1234567890"),
+        runner_environment: Some("self-hosted"),
+        hardware: &hw_aws,
+    })
+    .unwrap();
+    assert_eq!(det_self_ubuntu.provider, "self-hosted-aws");
 
     // Priority 3: env-key presence hints.
     let det_env_hint = detect_runner_provider(&ProviderDetectInput {

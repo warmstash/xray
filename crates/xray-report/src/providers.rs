@@ -70,7 +70,9 @@ pub fn detect_runner_provider(input: &ProviderDetectInput<'_>) -> Option<RunnerP
     }
 
     // 2. Jobs API `runner_labels` patterns.
-    let mut has_self_hosted_label = false;
+    let mut has_self_hosted_label = input
+        .runner_environment
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("self-hosted"));
     let mut standard_gh_label: Option<&str> = None;
     for label in input.runner_labels {
         let low = label.trim().to_ascii_lowercase();
