@@ -1,7 +1,7 @@
 //! `warmstash/xray` CLI binary (`init`, `sample`, `forensics`, `mark`, `diff`, and `report`).
 //!
 //! Uses a tiny zero-dependency argument parser to keep the compressed release binary well under
-//! the 500 KiB `.zst` budget.
+//! the 600 KiB `.zst` budget.
 
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};

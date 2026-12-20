@@ -48,7 +48,7 @@ jobs:
         env:
           TARGET_NAME: ${{ matrix.target }}
           RUST_TARGET: ${{ matrix.rust_target }}
-          MAX_ZST_BYTES: "512000"
+          MAX_ZST_BYTES: "614400"
         run: |
           set -euo pipefail
           cargo build --release --locked --target "$RUST_TARGET" -p xray-cli

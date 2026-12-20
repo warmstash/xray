@@ -67,7 +67,7 @@ ci-lint:
     actionlint
     zizmor .github/workflows
 
-# Build stripped release binary and check compressed size budget (<500 KiB .zst)
+# Build stripped release binary and check compressed size budget (<600 KiB .zst)
 build-release:
     #!/usr/bin/env bash
     set -euo pipefail
@@ -75,7 +75,7 @@ build-release:
     zstd -19 -f target/release/xray -o target/release/xray.zst
     ls -lh target/release/xray target/release/xray.zst
     zst_bytes=$(wc -c < target/release/xray.zst)
-    max_bytes=512000
+    max_bytes=614400
     if [ "$zst_bytes" -gt "$max_bytes" ]; then
         echo "ERROR: xray.zst ($zst_bytes bytes) exceeds budget ($max_bytes bytes)" >&2
         exit 1

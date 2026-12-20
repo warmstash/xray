@@ -35,7 +35,7 @@ On macOS and Windows matrix runners, `xray` gracefully emits a basic hardware/du
 - `crates/xray-protocol`: Canonical `schema_version: "1.0"` structs and handoff state types.
 - `crates/xray-sampler`: Linux `/proc`, `/sys`, PSI, `statvfs`, `CONFIG_PROC_CHILDREN` subtree tracking, strict allowlist-only `argv` redactor, and background daemon.
 - `crates/xray-report`: Bounded `<100 ms` workspace forensics, step alignment, sub-stage marker splitting, stage footprint & Amdahl breakdown, 7 bottleneck badges, grouped tool rollups, Failure Autopsy, deterministic rules `XRAY-001`–`XRAY-013`, Markdown + Mermaid renderer, `diff`, and standalone HTML report.
-- `crates/xray-cli`: Zero-dependency CLI binary (`init`, `sample`, `forensics`, `mark`, `annotate`, `diff`, `report`, `<500 KiB .zst`).
+- `crates/xray-cli`: Zero-dependency CLI binary (`init`, `sample`, `forensics`, `mark`, `annotate`, `diff`, `report`, `<600 KiB .zst`).
 - `.github/workflows/`: `ci.yml`, `live-e2e.yml`, and static musl `release.yml`.
 
 ## Verification
