@@ -1,5 +1,7 @@
 //! Canonical report schema matching `docs/specs/xray-v1.md` section 2.
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
@@ -24,13 +26,14 @@ pub enum StepNameSource {
 }
 
 /// Backing storage transport classification.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DiskTransport {
     Nvme,
     Virtio,
     ScsiOrVirtual,
     Tmpfs,
+    #[default]
     Unknown,
 }
 
@@ -111,6 +114,12 @@ pub struct XrayReport {
     pub tool_rollups: Vec<ToolRollup>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failure_autopsy: Option<FailureAutopsy>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub disk_devices: Vec<DiskDevSummary>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub net_interfaces: Vec<NetIfaceSummary>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub annotations: BTreeMap<String, String>,
     #[serde(default)]
     pub findings: Vec<Finding>,
     pub collector_meta: CollectorMeta,
@@ -235,6 +244,50 @@ pub struct MountInfo {
     pub start_avail_mib: u64,
     pub min_avail_mib: u64,
     pub end_avail_mib: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rotational: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scheduler: Option<String>,
+}
+
+/// Per-device block I/O delta captured inside a single sampling interval.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiskDevSample {
+    pub dev: String,
+    pub read_kib: u64,
+    pub write_kib: u64,
+    pub read_ops: u64,
+    pub write_ops: u64,
+    pub io_ms: u64,
+}
+
+/// Per-interface network byte delta captured inside a single sampling interval.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NetIfaceSample {
+    pub iface: String,
+    pub rx_kib: u64,
+    pub tx_kib: u64,
+}
+
+/// Aggregated per-device block I/O summary across a step or full job.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DiskDevSummary {
+    pub device: String,
+    #[serde(default)]
+    pub transport: DiskTransport,
+    pub read_mib: f64,
+    pub write_mib: f64,
+    pub read_ops: u64,
+    pub write_ops: u64,
+    pub io_ms: u64,
+}
+
+/// Aggregated per-interface network I/O summary across a step or full job.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct NetIfaceSummary {
+    pub iface: String,
+    pub rx_mib: f64,
+    pub tx_mib: f64,
 }
 
 /// Single 1 Hz system resource sample.
@@ -252,6 +305,10 @@ pub struct Sample1Hz {
     pub mem_avail_mib: u64,
     pub mem_cached_mib: u64,
     pub mem_dirty_mib: u64,
+    #[serde(default)]
+    pub mem_shmem_mib: u64,
+    #[serde(default)]
+    pub mem_writeback_mib: u64,
     pub swap_used_mib: u64,
     #[serde(default)]
     pub psi_cpu_some_pct: Option<f64>,
@@ -275,6 +332,10 @@ pub struct Sample1Hz {
     pub workspace_avail_mib: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mnt_avail_mib: Option<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub disk_devs: Vec<DiskDevSample>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub net_ifaces: Vec<NetIfaceSample>,
 }
 
 /// Per-step rolled-up resource summary and bottleneck classification.
@@ -309,6 +370,10 @@ pub struct StepSummary {
     pub min_mem_avail_mib: u64,
     pub peak_swap_used_mib: u64,
     #[serde(default)]
+    pub peak_mem_shmem_mib: u64,
+    #[serde(default)]
+    pub peak_mem_dirty_mib: u64,
+    #[serde(default)]
     pub psi_cpu_some_avg_pct: Option<f64>,
     #[serde(default)]
     pub psi_mem_some_avg_pct: Option<f64>,
@@ -320,7 +385,15 @@ pub struct StepSummary {
     pub psi_io_full_max_pct: Option<f64>,
     pub disk_read_mib: f64,
     pub disk_write_mib: f64,
+    #[serde(default)]
+    pub disk_read_ops: u64,
+    #[serde(default)]
+    pub disk_write_ops: u64,
+    #[serde(default)]
+    pub disk_io_ms: u64,
     pub disk_io_util_avg_pct: f64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub disk_devices: Vec<DiskDevSummary>,
     #[serde(default)]
     pub disk_space_delta_mib: i64,
     #[serde(default)]
@@ -329,6 +402,8 @@ pub struct StepSummary {
     pub min_root_avail_mib: Option<u64>,
     pub net_rx_mib: f64,
     pub net_tx_mib: f64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub net_interfaces: Vec<NetIfaceSummary>,
     pub bottleneck_badge: BottleneckBadge,
     #[serde(default)]
     pub observed_commands: Vec<String>,
@@ -437,11 +512,15 @@ pub struct AmdahlBucket {
     #[serde(default)]
     pub peak_mem_delta_mib: i64,
     #[serde(default)]
+    pub peak_mem_shmem_mib: u64,
+    #[serde(default)]
     pub disk_space_delta_mib: i64,
     #[serde(default)]
     pub disk_read_mib: f64,
     #[serde(default)]
     pub disk_write_mib: f64,
+    #[serde(default)]
+    pub disk_io_ms: u64,
     #[serde(default)]
     pub net_rx_mib: f64,
     #[serde(default)]

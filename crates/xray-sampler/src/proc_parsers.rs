@@ -2,7 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use xray_protocol::DiskTransport;
+use xray_protocol::{DiskDevSample, DiskTransport, NetIfaceSample};
 
 /// Cumulative CPU jiffies from a `/proc/stat` line.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -161,6 +161,8 @@ pub struct MemSnapshot {
     pub mem_avail_mib: u64,
     pub mem_cached_mib: u64,
     pub mem_dirty_mib: u64,
+    pub mem_shmem_mib: u64,
+    pub mem_writeback_mib: u64,
     pub swap_total_mib: u64,
     pub swap_used_mib: u64,
 }
@@ -174,6 +176,8 @@ pub fn parse_proc_meminfo(text: &str) -> MemSnapshot {
     let mut buffers_kib = 0u64;
     let mut cached_kib = 0u64;
     let mut dirty_kib = 0u64;
+    let mut shmem_kib = 0u64;
+    let mut writeback_kib = 0u64;
     let mut swap_total_kib = 0u64;
     let mut swap_free_kib = 0u64;
 
@@ -193,6 +197,8 @@ pub fn parse_proc_meminfo(text: &str) -> MemSnapshot {
             "Buffers" => buffers_kib = val,
             "Cached" => cached_kib = val,
             "Dirty" => dirty_kib = val,
+            "Shmem" => shmem_kib = val,
+            "Writeback" => writeback_kib = val,
             "SwapTotal" => swap_total_kib = val,
             "SwapFree" => swap_free_kib = val,
             _ => {}
@@ -210,6 +216,8 @@ pub fn parse_proc_meminfo(text: &str) -> MemSnapshot {
         mem_avail_mib: avail_kib >> 10,
         mem_cached_mib: cached_total_kib >> 10,
         mem_dirty_mib: dirty_kib >> 10,
+        mem_shmem_mib: shmem_kib >> 10,
+        mem_writeback_mib: writeback_kib >> 10,
         swap_total_mib: swap_total_kib >> 10,
         swap_used_mib: swap_used_kib >> 10,
     }
@@ -268,14 +276,15 @@ pub struct DiskDevStat {
     pub io_ms: u64,
 }
 
-/// Aggregated disk rates and utilization across whole block devices.
-#[derive(Debug, Default, Clone, Copy, PartialEq)]
+/// Aggregated disk rates, utilization, and active per-device deltas across whole block devices.
+#[derive(Debug, Default, Clone, PartialEq)]
 pub struct DiskDelta {
     pub read_kib_s: u64,
     pub write_kib_s: u64,
     pub read_iops: u64,
     pub write_iops: u64,
     pub io_util_pct: f64,
+    pub devices: Vec<DiskDevSample>,
 }
 
 /// Parses `/proc/diskstats`, keeping only whole block devices present in `allowed_whole_devs`.
@@ -325,22 +334,39 @@ pub fn compute_disk_delta<S1: std::hash::BuildHasher, S2: std::hash::BuildHasher
     let mut reads = 0u64;
     let mut writes = 0u64;
     let mut max_util_pct = 0.0f64;
+    let mut devices = Vec::new();
 
     for (dev, c) in curr {
         let Some(p) = prev.get(dev) else {
             continue;
         };
-        reads = reads.saturating_add(c.reads_completed.saturating_sub(p.reads_completed));
-        writes = writes.saturating_add(c.writes_completed.saturating_sub(p.writes_completed));
-        read_sectors = read_sectors.saturating_add(c.sectors_read.saturating_sub(p.sectors_read));
-        write_sectors =
-            write_sectors.saturating_add(c.sectors_written.saturating_sub(p.sectors_written));
+        let d_reads = c.reads_completed.saturating_sub(p.reads_completed);
+        let d_writes = c.writes_completed.saturating_sub(p.writes_completed);
+        let d_read_sectors = c.sectors_read.saturating_sub(p.sectors_read);
+        let d_write_sectors = c.sectors_written.saturating_sub(p.sectors_written);
         let dio_ms = c.io_ms.saturating_sub(p.io_ms);
+        reads = reads.saturating_add(d_reads);
+        writes = writes.saturating_add(d_writes);
+        read_sectors = read_sectors.saturating_add(d_read_sectors);
+        write_sectors = write_sectors.saturating_add(d_write_sectors);
         let util = ((dio_ms as f64 / interval_ms as f64) * 100.0).clamp(0.0, 100.0);
         if util > max_util_pct {
             max_util_pct = util;
         }
+        let d_read_kib = d_read_sectors / 2;
+        let d_write_kib = d_write_sectors / 2;
+        if d_read_kib > 0 || d_write_kib > 0 || d_reads > 0 || d_writes > 0 || dio_ms > 0 {
+            devices.push(DiskDevSample {
+                dev: dev.clone(),
+                read_kib: d_read_kib,
+                write_kib: d_write_kib,
+                read_ops: d_reads,
+                write_ops: d_writes,
+                io_ms: dio_ms,
+            });
+        }
     }
+    devices.sort_by(|a, b| a.dev.cmp(&b.dev));
 
     // Standard Linux sector size in `/proc/diskstats` is 512 bytes (2 sectors = 1 KiB).
     let read_kib = read_sectors / 2;
@@ -352,6 +378,7 @@ pub fn compute_disk_delta<S1: std::hash::BuildHasher, S2: std::hash::BuildHasher
         read_iops: (reads as f64 / interval_s).round() as u64,
         write_iops: (writes as f64 / interval_s).round() as u64,
         io_util_pct: round2(max_util_pct),
+        devices,
     }
 }
 
@@ -362,11 +389,12 @@ pub struct NetDevStat {
     pub tx_bytes: u64,
 }
 
-/// Aggregated RX/TX KiB/s rates across non-virtual host interfaces.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+/// Aggregated RX/TX KiB/s rates and active per-interface deltas across non-virtual host NICs.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct NetDelta {
     pub rx_kib_s: u64,
     pub tx_kib_s: u64,
+    pub ifaces: Vec<NetIfaceSample>,
 }
 
 /// Returns `true` for loopback and container/virtual bridge interfaces.
@@ -417,17 +445,53 @@ pub fn compute_net_delta<S1: std::hash::BuildHasher, S2: std::hash::BuildHasher>
     let interval_s = interval_ms as f64 / 1000.0;
     let mut rx_bytes = 0u64;
     let mut tx_bytes = 0u64;
+    let mut ifaces = Vec::new();
     for (iface, c) in curr {
         let Some(p) = prev.get(iface) else {
             continue;
         };
-        rx_bytes = rx_bytes.saturating_add(c.rx_bytes.saturating_sub(p.rx_bytes));
-        tx_bytes = tx_bytes.saturating_add(c.tx_bytes.saturating_sub(p.tx_bytes));
+        let d_rx = c.rx_bytes.saturating_sub(p.rx_bytes);
+        let d_tx = c.tx_bytes.saturating_sub(p.tx_bytes);
+        rx_bytes = rx_bytes.saturating_add(d_rx);
+        tx_bytes = tx_bytes.saturating_add(d_tx);
+        let rx_kib = d_rx / 1024;
+        let tx_kib = d_tx / 1024;
+        if rx_kib > 0 || tx_kib > 0 {
+            ifaces.push(NetIfaceSample {
+                iface: iface.clone(),
+                rx_kib,
+                tx_kib,
+            });
+        }
     }
+    ifaces.sort_by(|a, b| a.iface.cmp(&b.iface));
     NetDelta {
         rx_kib_s: ((rx_bytes as f64 / 1024.0) / interval_s).round() as u64,
         tx_kib_s: ((tx_bytes as f64 / 1024.0) / interval_s).round() as u64,
+        ifaces,
     }
+}
+
+/// Extracts the active Linux block I/O scheduler name from `/sys/block/<dev>/queue/scheduler`.
+#[must_use]
+pub fn parse_block_scheduler(text: &str) -> Option<String> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let (Some(open), Some(close)) = (trimmed.find('['), trimmed.find(']')) {
+        if close > open + 1 {
+            let active = trimmed[open + 1..close].trim();
+            if !active.is_empty() {
+                return Some(active.to_string());
+            }
+        }
+    }
+    trimmed
+        .split_whitespace()
+        .next()
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
 }
 
 /// Parsed fields from `/proc/<pid>/stat`.
@@ -753,6 +817,8 @@ MemAvailable:   12288000 kB
 Buffers:          512000 kB
 Cached:          4096000 kB
 Dirty:             65536 kB
+Writeback:          8192 kB
+Shmem:            262144 kB
 SwapTotal:       4194304 kB
 SwapFree:        3145728 kB
 ";
@@ -762,6 +828,8 @@ SwapFree:        3145728 kB
         assert_eq!(m.mem_used_mib, 4_000);
         assert_eq!(m.mem_cached_mib, 4_500);
         assert_eq!(m.mem_dirty_mib, 64);
+        assert_eq!(m.mem_writeback_mib, 8);
+        assert_eq!(m.mem_shmem_mib, 256);
         assert_eq!(m.swap_total_mib, 4_096);
         assert_eq!(m.swap_used_mib, 1_024);
 
@@ -817,6 +885,13 @@ Cached:          512000 kB
         assert_eq!(delta.read_iops, 10);
         assert_eq!(delta.write_iops, 20);
         assert_eq!(delta.io_util_pct, 35.0);
+        assert_eq!(delta.devices.len(), 1);
+        assert_eq!(delta.devices[0].dev, "sda");
+        assert_eq!(delta.devices[0].read_kib, 200);
+        assert_eq!(delta.devices[0].write_kib, 500);
+        assert_eq!(delta.devices[0].read_ops, 10);
+        assert_eq!(delta.devices[0].write_ops, 20);
+        assert_eq!(delta.devices[0].io_ms, 350);
     }
 
     #[test]
@@ -846,6 +921,24 @@ enp0s6: 11264 1 0 0 0 0 0 0 7168 1 0 0 0 0 0 0
         // Newly appearing `eth1` does not spike on first sample.
         assert_eq!(d.rx_kib_s, 10);
         assert_eq!(d.tx_kib_s, 5);
+        assert_eq!(
+            d.ifaces,
+            vec![NetIfaceSample {
+                iface: "enp0s6".to_string(),
+                rx_kib: 10,
+                tx_kib: 5,
+            }]
+        );
+    }
+
+    #[test]
+    fn parses_block_scheduler() {
+        assert_eq!(
+            parse_block_scheduler("none [mq-deadline] kyber\n").as_deref(),
+            Some("mq-deadline")
+        );
+        assert_eq!(parse_block_scheduler("none\n").as_deref(), Some("none"));
+        assert_eq!(parse_block_scheduler("   "), None);
     }
 
     #[test]

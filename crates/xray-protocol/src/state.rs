@@ -106,6 +106,14 @@ pub struct StageMarker {
     pub name: String,
 }
 
+/// Optional structured key-value annotation written by `xray annotate key=value`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AnnotationEntry {
+    pub ts_ms: u64,
+    pub key: String,
+    pub value: String,
+}
+
 /// Optional run-context metadata supplied via `--context-json` to `xray report`.
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RunContextInput {
@@ -139,13 +147,16 @@ pub struct RunContextInput {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+
     use serde_json::{json, Map};
 
     use super::*;
     use crate::schema::{
-        AmdahlBucket, AmdahlSummary, BottleneckBadge, CacheDirInfo, DiskTransport, Finding,
-        FindingSeverity, GitForensics, MountInfo, MtimeForensics, PhaseBucket, RunContext,
-        Sample1Hz, StepNameSource, StepSummary, WorkspaceForensics, XrayReport,
+        AmdahlBucket, AmdahlSummary, BottleneckBadge, CacheDirInfo, DiskDevSample, DiskDevSummary,
+        DiskTransport, Finding, FindingSeverity, GitForensics, MountInfo, MtimeForensics,
+        NetIfaceSample, NetIfaceSummary, PhaseBucket, RunContext, Sample1Hz, StepNameSource,
+        StepSummary, WorkspaceForensics, XrayReport,
     };
     use crate::SCHEMA_VERSION;
 
@@ -190,6 +201,8 @@ mod tests {
                 start_avail_mib: 58_112,
                 min_avail_mib: 49_820,
                 end_avail_mib: 50_110,
+                rotational: Some(false),
+                scheduler: Some("mq-deadline".to_string()),
             }],
             workspace_mount_path: Some("/".to_string()),
             workspace_dev_id: Some(2049),
@@ -244,6 +257,8 @@ mod tests {
                 mem_avail_mib: 12_572,
                 mem_cached_mib: 2180,
                 mem_dirty_mib: 64,
+                mem_shmem_mib: 512,
+                mem_writeback_mib: 8,
                 swap_used_mib: 0,
                 psi_cpu_some_pct: Some(4.2),
                 psi_mem_some_pct: Some(0.0),
@@ -260,6 +275,19 @@ mod tests {
                 root_avail_mib: 57_980,
                 workspace_avail_mib: None,
                 mnt_avail_mib: None,
+                disk_devs: vec![DiskDevSample {
+                    dev: "nvme0n1".to_string(),
+                    read_kib: 12_480,
+                    write_kib: 48_920,
+                    read_ops: 310,
+                    write_ops: 620,
+                    io_ms: 345,
+                }],
+                net_ifaces: vec![NetIfaceSample {
+                    iface: "eth0".to_string(),
+                    rx_kib: 8120,
+                    tx_kib: 410,
+                }],
             }],
             steps: vec![StepSummary {
                 index: 4,
@@ -285,6 +313,8 @@ mod tests {
                 peak_mem_delta_mib: 1110,
                 min_mem_avail_mib: 11_774,
                 peak_swap_used_mib: 0,
+                peak_mem_shmem_mib: 512,
+                peak_mem_dirty_mib: 64,
                 psi_cpu_some_avg_pct: Some(0.4),
                 psi_mem_some_avg_pct: Some(0.0),
                 psi_mem_full_max_pct: Some(0.0),
@@ -292,12 +322,29 @@ mod tests {
                 psi_io_full_max_pct: Some(0.1),
                 disk_read_mib: 42.3,
                 disk_write_mib: 11.8,
+                disk_read_ops: 310,
+                disk_write_ops: 620,
+                disk_io_ms: 345,
                 disk_io_util_avg_pct: 1.2,
+                disk_devices: vec![DiskDevSummary {
+                    device: "nvme0n1".to_string(),
+                    transport: DiskTransport::Nvme,
+                    read_mib: 42.3,
+                    write_mib: 11.8,
+                    read_ops: 310,
+                    write_ops: 620,
+                    io_ms: 345,
+                }],
                 disk_space_delta_mib: 120,
                 peak_disk_space_delta_mib: 150,
                 min_root_avail_mib: Some(57_830),
                 net_rx_mib: 0.4,
                 net_tx_mib: 0.2,
+                net_interfaces: vec![NetIfaceSummary {
+                    iface: "eth0".to_string(),
+                    rx_mib: 0.4,
+                    tx_mib: 0.2,
+                }],
                 bottleneck_badge: BottleneckBadge::SingleCoreBound,
                 observed_commands: vec!["pnpm exec tsc".to_string()],
                 is_substage: false,
@@ -357,15 +404,32 @@ mod tests {
                     cpu_core_seconds: 59.72,
                     peak_mem_used_mib: 4210,
                     peak_mem_delta_mib: 1110,
+                    peak_mem_shmem_mib: 512,
                     disk_space_delta_mib: 120,
                     disk_read_mib: 42.3,
                     disk_write_mib: 11.8,
+                    disk_io_ms: 345,
                     net_rx_mib: 0.4,
                     net_tx_mib: 0.2,
                 }],
             }),
             tool_rollups: Vec::new(),
             failure_autopsy: None,
+            disk_devices: vec![DiskDevSummary {
+                device: "nvme0n1".to_string(),
+                transport: DiskTransport::Nvme,
+                read_mib: 42.3,
+                write_mib: 11.8,
+                read_ops: 310,
+                write_ops: 620,
+                io_ms: 345,
+            }],
+            net_interfaces: vec![NetIfaceSummary {
+                iface: "eth0".to_string(),
+                rx_mib: 0.4,
+                tx_mib: 0.2,
+            }],
+            annotations: BTreeMap::from([("cache_hit".to_string(), "true".to_string())]),
             findings: vec![Finding {
                 id: "XRAY-001".to_string(),
                 severity: FindingSeverity::Warning,
@@ -397,6 +461,14 @@ mod tests {
         assert_eq!(val["steps"][0]["bucket"], "lint_typecheck");
         assert_eq!(val["steps"][0]["bottleneck_badge"], "single_core_bound");
         assert_eq!(val["findings"][0]["severity"], "warning");
+        assert_eq!(val["storage"]["mounts"][0]["rotational"], false);
+        assert_eq!(val["storage"]["mounts"][0]["scheduler"], "mq-deadline");
+        assert_eq!(val["samples"][0]["mem_shmem_mib"], 512);
+        assert_eq!(val["samples"][0]["disk_devs"][0]["dev"], "nvme0n1");
+        assert_eq!(val["samples"][0]["net_ifaces"][0]["iface"], "eth0");
+        assert_eq!(val["disk_devices"][0]["io_ms"], 345);
+        assert_eq!(val["net_interfaces"][0]["rx_mib"], 0.4);
+        assert_eq!(val["annotations"]["cache_hit"], "true");
 
         let decoded: XrayReport = serde_json::from_value(val).unwrap();
         assert_eq!(decoded, report);

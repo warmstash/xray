@@ -14,8 +14,9 @@ use xray_protocol::{
 };
 
 use crate::proc_parsers::{
-    classify_cpu_sku, classify_disk_transport, format_rfc3339_utc_ms, parse_cpuinfo, parse_net_dev,
-    parse_proc_filesystems, parse_proc_meminfo, parse_proc_mounts, parse_proc_pid_stat,
+    classify_cpu_sku, classify_disk_transport, format_rfc3339_utc_ms, parse_block_scheduler,
+    parse_cpuinfo, parse_net_dev, parse_proc_filesystems, parse_proc_meminfo, parse_proc_mounts,
+    parse_proc_pid_stat,
 };
 use crate::SamplerError;
 
@@ -250,6 +251,18 @@ fn capture_storage_topology(workspace: Option<&Path>) -> StorageTopology {
         let parent_block_dev = resolve_parent_block_dev(dev_id);
         let transport = classify_disk_transport(parent_block_dev.as_deref(), fs_type.as_deref());
         let is_ephemeral = path_str == "/mnt" && transport == DiskTransport::Nvme;
+        let (rotational, scheduler) = parent_block_dev.as_deref().map_or((None, None), |dev| {
+            let rot = read_trimmed_opt(&format!("/sys/block/{dev}/queue/rotational")).and_then(
+                |v| match v.as_str() {
+                    "0" => Some(false),
+                    "1" => Some(true),
+                    _ => None,
+                },
+            );
+            let sched = read_trimmed_opt(&format!("/sys/block/{dev}/queue/scheduler"))
+                .and_then(|s| parse_block_scheduler(&s));
+            (rot, sched)
+        });
 
         mounts.push(MountInfo {
             path: path_str,
@@ -263,6 +276,8 @@ fn capture_storage_topology(workspace: Option<&Path>) -> StorageTopology {
             start_avail_mib: avail_mib,
             min_avail_mib: avail_mib,
             end_avail_mib: avail_mib,
+            rotational,
+            scheduler,
         });
     }
 

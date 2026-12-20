@@ -11,12 +11,13 @@ pub mod rules;
 pub mod skus;
 pub mod steps;
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use thiserror::Error;
 use xray_protocol::{
-    ApiStepsInput, InitState, RunContext, RunContextInput, Sample1Hz, SamplerRunOutput,
-    StageMarker, WorkspaceForensics, XrayReport, SCHEMA_VERSION,
+    AnnotationEntry, ApiStepsInput, InitState, RunContext, RunContextInput, Sample1Hz,
+    SamplerRunOutput, StageMarker, WorkspaceForensics, XrayReport, SCHEMA_VERSION,
 };
 
 pub use badges::{badge_display_label, classify_bottleneck_badge};
@@ -28,8 +29,9 @@ pub use markdown::render_markdown_summary;
 pub use rules::evaluate_findings;
 pub use skus::{lookup_sku_info, SkuReference};
 pub use steps::{
-    align_and_rollup_steps, compute_failure_autopsy, parse_rfc3339_utc_ms,
-    reconcile_spans_and_build_tool_rollups, AlignStepsInput,
+    aggregate_disk_devices, aggregate_net_interfaces, align_and_rollup_steps,
+    compute_failure_autopsy, parse_rfc3339_utc_ms, reconcile_spans_and_build_tool_rollups,
+    AlignStepsInput,
 };
 
 /// Errors produced by `xray-report` operations.
@@ -54,8 +56,55 @@ pub struct BuildReportInput {
     pub forensics: Option<WorkspaceForensics>,
     pub api_steps: Option<ApiStepsInput>,
     pub markers: Vec<StageMarker>,
+    pub annotations: BTreeMap<String, String>,
     pub context: RunContextInput,
     pub post_ended_at_utc: Option<String>,
+}
+
+const MAX_ANNOTATIONS: usize = 64;
+const MAX_ANNOTATION_KEY_CHARS: usize = 64;
+const MAX_ANNOTATION_VAL_CHARS: usize = 256;
+
+/// Parses optional `annotations.jsonl` (JSONL `AnnotationEntry` or `key=value` lines).
+#[must_use]
+pub fn parse_annotations_text(text: &str) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let pair = if let Ok(entry) = serde_json::from_str::<AnnotationEntry>(trimmed) {
+            Some((entry.key, entry.value))
+        } else {
+            trimmed
+                .split_once('=')
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+        };
+        let Some((raw_k, raw_v)) = pair else {
+            continue;
+        };
+        let key = sanitize_annotation_field(&raw_k, MAX_ANNOTATION_KEY_CHARS);
+        if key.is_empty() {
+            continue;
+        }
+        if !out.contains_key(&key) && out.len() >= MAX_ANNOTATIONS {
+            continue;
+        }
+        let val = sanitize_annotation_field(&raw_v, MAX_ANNOTATION_VAL_CHARS);
+        out.insert(key, val);
+    }
+    out
+}
+
+fn sanitize_annotation_field(raw: &str, max_chars: usize) -> String {
+    raw.trim()
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(max_chars)
+        .collect::<String>()
+        .trim()
+        .to_string()
 }
 
 /// Parses optional `markers.jsonl` (either JSONL `{"ts_ms":...,"name":"..."}` or `<ts_ms>\t<name>`).
@@ -112,7 +161,12 @@ pub fn build_report(input: BuildReportInput) -> XrayReport {
         api_steps: input.api_steps.as_ref(),
         markers: &input.markers,
         samples: &input.samples,
+        mounts: &storage.mounts,
     });
+
+    let sample_refs: Vec<&Sample1Hz> = input.samples.iter().collect();
+    let disk_devices = aggregate_disk_devices(&sample_refs, &storage.mounts);
+    let net_interfaces = aggregate_net_interfaces(&sample_refs);
 
     let mut process_spans = input.sampler_output.process_spans;
     let tool_rollups = reconcile_spans_and_build_tool_rollups(&mut process_spans, &steps);
@@ -164,6 +218,9 @@ pub fn build_report(input: BuildReportInput) -> XrayReport {
         amdahl: Some(amdahl),
         tool_rollups,
         failure_autopsy,
+        disk_devices,
+        net_interfaces,
+        annotations: input.annotations,
         findings: Vec::new(),
         collector_meta,
     };

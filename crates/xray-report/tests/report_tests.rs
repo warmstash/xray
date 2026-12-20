@@ -2,6 +2,7 @@
 //! bucketing, Amdahl ceiling, bottleneck badges, all 8 rules + negative guards,
 //! step alignment, bounded workspace forensics, and golden Markdown snapshot/escaping.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 use std::process::Command;
@@ -17,9 +18,10 @@ use xray_protocol::{
 use xray_report::{
     align_and_rollup_steps, build_report, classify_bottleneck_badge, classify_step_bucket,
     compute_amdahl, compute_failure_autopsy, diff_reports, evaluate_findings, lookup_sku_info,
-    parse_markers_text, parse_rfc3339_utc_ms, reconcile_forensics_with_steps,
-    reconcile_spans_and_build_tool_rollups, render_diff_markdown, render_html_report,
-    render_markdown_summary, run_workspace_forensics, AlignStepsInput, BuildReportInput,
+    parse_annotations_text, parse_markers_text, parse_rfc3339_utc_ms,
+    reconcile_forensics_with_steps, reconcile_spans_and_build_tool_rollups, render_diff_markdown,
+    render_html_report, render_markdown_summary, run_workspace_forensics, AlignStepsInput,
+    BuildReportInput,
 };
 
 fn base_hw(logical_cpus: u32, mem_total_mib: u64) -> HardwareFingerprint {
@@ -63,6 +65,8 @@ fn base_storage() -> StorageTopology {
             start_avail_mib: 58_000,
             min_avail_mib: 50_000,
             end_avail_mib: 50_100,
+            rotational: None,
+            scheduler: None,
         }],
         workspace_mount_path: Some("/".to_string()),
         workspace_dev_id: Some(2049),
@@ -86,6 +90,8 @@ fn make_sample(t_ms: u64, active_cores: f64, mem_used_mib: u64, mem_avail_mib: u
         mem_avail_mib,
         mem_cached_mib: 2000,
         mem_dirty_mib: 16,
+        mem_shmem_mib: 0,
+        mem_writeback_mib: 0,
         swap_used_mib: 0,
         psi_cpu_some_pct: Some(0.4),
         psi_mem_some_pct: Some(0.0),
@@ -102,6 +108,8 @@ fn make_sample(t_ms: u64, active_cores: f64, mem_used_mib: u64, mem_avail_mib: u
         root_avail_mib: 50_000,
         workspace_avail_mib: None,
         mnt_avail_mib: None,
+        disk_devs: Vec::new(),
+        net_ifaces: Vec::new(),
     }
 }
 
@@ -130,6 +138,8 @@ fn make_step(index: usize, name: &str, bucket: PhaseBucket, duration_ms: u64) ->
         peak_mem_delta_mib: 500,
         min_mem_avail_mib: 14_000,
         peak_swap_used_mib: 0,
+        peak_mem_shmem_mib: 0,
+        peak_mem_dirty_mib: 16,
         psi_cpu_some_avg_pct: Some(0.4),
         psi_mem_some_avg_pct: Some(0.0),
         psi_mem_full_max_pct: Some(0.0),
@@ -137,12 +147,17 @@ fn make_step(index: usize, name: &str, bucket: PhaseBucket, duration_ms: u64) ->
         psi_io_full_max_pct: Some(0.1),
         disk_read_mib: 10.0,
         disk_write_mib: 10.0,
+        disk_read_ops: 0,
+        disk_write_ops: 0,
+        disk_io_ms: 0,
         disk_io_util_avg_pct: 2.0,
+        disk_devices: Vec::new(),
         disk_space_delta_mib: 0,
         peak_disk_space_delta_mib: 0,
         min_root_avail_mib: Some(50_000),
         net_rx_mib: 0.0,
         net_tx_mib: 0.0,
+        net_interfaces: Vec::new(),
         bottleneck_badge: BottleneckBadge::SingleCoreBound,
         observed_commands: Vec::new(),
         is_substage: false,
@@ -190,6 +205,7 @@ fn empty_report(logical_cpus: u32, mem_total_mib: u64) -> xray_protocol::XrayRep
         forensics: None,
         api_steps: None,
         markers: Vec::new(),
+        annotations: BTreeMap::new(),
         context: RunContextInput::default(),
         post_ended_at_utc: Some("2026-12-19T12:01:40.000Z".to_string()),
     })
@@ -530,6 +546,8 @@ fn rules_001_through_008_trigger_and_guard_properly() {
         start_avail_mib: 95_000,
         min_avail_mib: 95_000,
         end_avail_mib: 95_000,
+        rotational: None,
+        scheduler: None,
     });
     r8.samples = vec![make_sample(1000, 1.0, 2000, 14_000)];
     assert!(!evaluate_findings(&r8).iter().any(|f| f.id == "XRAY-008"));
@@ -627,6 +645,7 @@ fn step_alignment_overlays_api_names_and_falls_back() {
         api_steps: Some(&api),
         markers: &[],
         samples: &samples,
+        mounts: &[],
     });
     assert_eq!(src, StepNameSource::GithubApi);
     assert!(!steps.iter().any(|s| s.name.contains("warmstash/xray")));
@@ -649,6 +668,7 @@ fn step_alignment_overlays_api_names_and_falls_back() {
         api_steps: None,
         markers: &[],
         samples: &samples,
+        mounts: &[],
     });
     assert_eq!(rw_src, StepNameSource::RunnerWorker);
     assert_eq!(rw_steps[1].name, "run: cargo test --workspace");
@@ -663,6 +683,7 @@ fn step_alignment_overlays_api_names_and_falls_back() {
         api_steps: None,
         markers: &[],
         samples: &samples[..5],
+        mounts: &[],
     });
     assert_eq!(fb_src, StepNameSource::Fallback);
     assert_eq!(fb_steps.len(), 1);
@@ -859,6 +880,7 @@ fn golden_markdown_snapshot_and_xss_escaping() {
         forensics: None,
         api_steps: Some(api_steps),
         markers: Vec::new(),
+        annotations: BTreeMap::new(),
         context: RunContextInput {
             runner_image_os: Some("ubuntu24".to_string()),
             runner_image_version: Some("20261215.1.0".to_string()),
@@ -977,6 +999,7 @@ fn custom_xray_names_markers_storage_deltas_and_tool_rollups() {
         api_steps: Some(&api),
         markers: &markers,
         samples: &samples,
+        mounts: &[],
     });
     assert!(!steps
         .iter()
@@ -1119,6 +1142,8 @@ fn rules_009_through_013_trigger_and_guard_properly() {
         start_avail_mib: 90_000,
         min_avail_mib: 89_500,
         end_avail_mib: 89_500,
+        rotational: None,
+        scheduler: None,
     });
     let mut w_sample = make_sample(1000, 2.0, 3000, 13_000);
     w_sample.disk_write_kib_s = 3 * 1024 * 1024; // 3 GiB in 1s
@@ -1147,6 +1172,159 @@ fn rules_009_through_013_trigger_and_guard_properly() {
     r13.steps = vec![cr, cs];
     r13.amdahl = Some(compute_amdahl(&r13.steps, 100_000));
     assert!(evaluate_findings(&r13).iter().any(|f| f.id == "XRAY-013"));
+}
+
+#[test]
+fn shmem_per_device_io_and_annotations_round_trip_and_render_safely() {
+    use xray_protocol::{DiskDevSample, NetIfaceSample};
+
+    let base_ms = 1_797_681_600_000u64;
+    let mut s1 = make_sample(1_000, 2.0, 4_000, 12_000);
+    s1.mem_shmem_mib = 512;
+    s1.mem_dirty_mib = 48;
+    s1.disk_devs = vec![DiskDevSample {
+        dev: "nvme0n1".to_string(),
+        read_kib: 10_240,
+        write_kib: 20_480,
+        read_ops: 100,
+        write_ops: 200,
+        io_ms: 150,
+    }];
+    s1.net_ifaces = vec![NetIfaceSample {
+        iface: "eth0".to_string(),
+        rx_kib: 4_096,
+        tx_kib: 2_048,
+    }];
+
+    let mut s2 = make_sample(2_000, 2.0, 4_500, 11_500);
+    s2.mem_shmem_mib = 1_024;
+    s2.mem_dirty_mib = 96;
+    s2.disk_devs = vec![DiskDevSample {
+        dev: "sda".to_string(),
+        read_kib: 2_048,
+        write_kib: 4_096,
+        read_ops: 20,
+        write_ops: 40,
+        io_ms: 80,
+    }];
+    s2.net_ifaces = vec![NetIfaceSample {
+        iface: "eth0".to_string(),
+        rx_kib: 1_024,
+        tx_kib: 512,
+    }];
+
+    let annotations = parse_annotations_text(
+        "{\"ts_ms\":1,\"key\":\"cache_hit\",\"value\":\"true\"}\n\
+         evil_key=a|`b\x1b[31m\n\
+         cache_hit=false\n\
+         badline\n",
+    );
+    assert_eq!(
+        annotations.get("cache_hit").map(String::as_str),
+        Some("false")
+    );
+    assert_eq!(
+        annotations.get("evil_key").map(String::as_str),
+        Some("a|`b[31m")
+    );
+
+    let init = InitState {
+        schema_version: SCHEMA_VERSION.to_string(),
+        xray_version: "0.3.0".to_string(),
+        telemetry_level: TelemetryLevel::Standard,
+        pre_started_at_utc: "2026-12-19T12:00:00.000Z".to_string(),
+        pre_started_at_ms: base_ms,
+        runner_worker_pid: None,
+        excluded_pids: Vec::new(),
+        hardware: base_hw(4, 16_000),
+        storage: StorageTopology {
+            mounts: vec![MountInfo {
+                path: "/".to_string(),
+                device: Some("/dev/root".to_string()),
+                parent_block_dev: Some("sda".to_string()),
+                dev_id: 2049,
+                fs_type: Some("ext4".to_string()),
+                transport: DiskTransport::ScsiOrVirtual,
+                is_ephemeral: false,
+                total_mib: 73_728,
+                start_avail_mib: 58_000,
+                min_avail_mib: 50_000,
+                end_avail_mib: 50_100,
+                rotational: Some(false),
+                scheduler: Some("mq-deadline".to_string()),
+            }],
+            workspace_mount_path: Some("/".to_string()),
+            workspace_dev_id: Some(2049),
+            tmp_dev_id: Some(2049),
+            shm_dev_id: Some(27),
+            cross_device_workspace_tmp: false,
+            network_interfaces: vec!["eth0".to_string()],
+        },
+    };
+    let sampler_output = SamplerRunOutput {
+        schema_version: SCHEMA_VERSION.to_string(),
+        started_at_ms: base_ms,
+        ended_at_ms: base_ms + 3_000,
+        step_windows: vec![StepWindow {
+            index: 0,
+            pid: 100,
+            start_time_ticks: 1,
+            label: "Build".to_string(),
+            action_slug: None,
+            kind: StepWindowKind::ShellRun,
+            start_ms: 0,
+            end_ms: Some(3_000),
+            observed_commands: Vec::new(),
+        }],
+        process_spans: Vec::new(),
+        mount_avail: Vec::new(),
+        collector_meta: CollectorMeta {
+            sample_interval_ms: 1000,
+            proc_poll_interval_ms: 250,
+            samples_collected: 2,
+            samples_dropped: 0,
+            process_spans_total: 0,
+            process_spans_capped: false,
+            sampler_cpu_ms: 5,
+            sampler_cpu_pct: 0.1,
+            sampler_peak_rss_kib: 4096,
+            forensics_ms: 0,
+            warnings: Vec::new(),
+        },
+    };
+    let report = build_report(BuildReportInput {
+        init,
+        sampler_output,
+        samples: vec![s1, s2],
+        forensics: None,
+        api_steps: None,
+        markers: Vec::new(),
+        annotations,
+        context: RunContextInput::default(),
+        post_ended_at_utc: Some("2026-12-19T12:00:03.000Z".to_string()),
+    });
+
+    assert_eq!(report.steps[0].peak_mem_shmem_mib, 1_024);
+    assert_eq!(report.steps[0].peak_mem_dirty_mib, 96);
+    assert_eq!(report.steps[0].disk_read_ops, 120);
+    assert_eq!(report.steps[0].disk_write_ops, 240);
+    assert_eq!(report.steps[0].disk_io_ms, 230);
+    assert!((report.steps[0].disk_read_mib - 12.0).abs() < 0.01);
+    assert!((report.steps[0].net_rx_mib - 5.0).abs() < 0.01);
+    assert_eq!(report.disk_devices.len(), 2);
+    assert_eq!(report.disk_devices[0].device, "nvme0n1");
+    assert_eq!(report.disk_devices[0].transport, DiskTransport::Nvme);
+    assert_eq!(report.net_interfaces[0].iface, "eth0");
+
+    let md = render_markdown_summary(&report, None);
+    assert!(md.contains("Annotations:"));
+    assert!(md.contains("cache_hit=false"));
+    assert!(md.contains("evil_key=a\\|'b"));
+    assert!(!md.contains('\x1b'));
+    assert!(md.contains("SSD, sched=mq-deadline"));
+    assert!(md.contains("Per-Device Disk I/O"));
+    assert!(md.contains("`nvme0n1`"));
+    assert!(md.contains("`150 ms`"));
 }
 
 #[test]

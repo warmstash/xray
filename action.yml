@@ -35,6 +35,14 @@ inputs:
     description: 'System /proc sampling interval in milliseconds (clamped 250..=5000).'
     required: false
     default: '1000'
+  artifact-name:
+    description: 'Optional GitHub Actions artifact name to upload xray-report.json, xray-summary.md, and xray-report.html in post (empty disables upload).'
+    required: false
+    default: ''
+  artifact-retention-days:
+    description: 'Retention days for uploaded xray artifact (0 uses repository default).'
+    required: false
+    default: '0'
   xray-version:
     description: 'Version tag of xray binary to download (e.g. v0.1.0 or latest).'
     required: false
@@ -57,6 +65,16 @@ outputs:
     description: 'Parent block device backing / (emitted in main and post).'
   kernel-version:
     description: 'Kernel release string (emitted in main and post).'
+  cpu-sku-key:
+    description: 'Normalized CPU SKU key (e.g. xeon-6975p-c) emitted in main and post.'
+  cpu-sku-tier:
+    description: 'CPU SKU performance tier (fast, medium, slow, or unknown) emitted in main and post.'
+  root-disk-transport:
+    description: 'Backing storage transport for / (nvme, virtio, scsi_or_virtual, or unknown) emitted in main and post.'
+  has-ephemeral-mnt:
+    description: 'Whether a separate ephemeral NVMe /mnt mount was detected (true or false).'
+  artifact-id:
+    description: 'GitHub Actions artifact ID when artifact-name upload succeeds in post.'
   report-json-path:
     description: 'Absolute path to generated xray-report.json.'
   report-md-path:

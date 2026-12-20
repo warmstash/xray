@@ -15,6 +15,8 @@ export interface ActionConfig {
   summaryTitle: string;
   reportPath: string;
   sampleIntervalMs: number;
+  artifactName: string;
+  artifactRetentionDays: number;
   xrayVersion: string;
   xrayPath: string;
   binaryCdnUrl: string;
@@ -46,6 +48,14 @@ function parseIntervalMs(raw: string): number {
   return Math.min(5000, Math.max(250, parsed));
 }
 
+function parseNonNegativeInt(raw: string, defaultValue: number): number {
+  const parsed = Number.parseInt(raw, 10);
+  if (!Number.isFinite(parsed) || parsed < 0) {
+    return defaultValue;
+  }
+  return parsed;
+}
+
 export function loadConfig(): ActionConfig {
   const rawCdn = process.env["INPUT_BINARY-CDN-URL"];
   const binaryCdnUrl =
@@ -60,6 +70,11 @@ export function loadConfig(): ActionConfig {
     summaryTitle: core.getInput("summary-title"),
     reportPath: core.getInput("report-path"),
     sampleIntervalMs: parseIntervalMs(core.getInput("sample-interval-ms")),
+    artifactName: core.getInput("artifact-name"),
+    artifactRetentionDays: parseNonNegativeInt(
+      core.getInput("artifact-retention-days"),
+      0,
+    ),
     xrayVersion: core.getInput("xray-version") || "latest",
     xrayPath: core.getInput("xray-path"),
     binaryCdnUrl,

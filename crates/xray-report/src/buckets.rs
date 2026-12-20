@@ -338,9 +338,11 @@ struct BucketAccum {
     cpu_core_seconds: f64,
     peak_mem_used_mib: u64,
     peak_mem_delta_mib: i64,
+    peak_mem_shmem_mib: u64,
     disk_space_delta_mib: i64,
     disk_read_mib: f64,
     disk_write_mib: f64,
+    disk_io_ms: u64,
     net_rx_mib: f64,
     net_tx_mib: f64,
 }
@@ -365,9 +367,11 @@ pub fn compute_amdahl(steps: &[StepSummary], job_duration_ms: u64) -> AmdahlSumm
                 cpu_core_seconds: 0.0,
                 peak_mem_used_mib: 0,
                 peak_mem_delta_mib: 0,
+                peak_mem_shmem_mib: 0,
                 disk_space_delta_mib: 0,
                 disk_read_mib: 0.0,
                 disk_write_mib: 0.0,
+                disk_io_ms: 0,
                 net_rx_mib: 0.0,
                 net_tx_mib: 0.0,
             });
@@ -376,11 +380,13 @@ pub fn compute_amdahl(steps: &[StepSummary], job_duration_ms: u64) -> AmdahlSumm
         entry.cpu_core_seconds += step.cpu_core_seconds;
         entry.peak_mem_used_mib = entry.peak_mem_used_mib.max(step.peak_mem_used_mib);
         entry.peak_mem_delta_mib = entry.peak_mem_delta_mib.max(step.peak_mem_delta_mib);
+        entry.peak_mem_shmem_mib = entry.peak_mem_shmem_mib.max(step.peak_mem_shmem_mib);
         entry.disk_space_delta_mib = entry
             .disk_space_delta_mib
             .saturating_add(step.disk_space_delta_mib);
         entry.disk_read_mib += step.disk_read_mib;
         entry.disk_write_mib += step.disk_write_mib;
+        entry.disk_io_ms = entry.disk_io_ms.saturating_add(step.disk_io_ms);
         entry.net_rx_mib += step.net_rx_mib;
         entry.net_tx_mib += step.net_tx_mib;
     }
@@ -415,9 +421,11 @@ pub fn compute_amdahl(steps: &[StepSummary], job_duration_ms: u64) -> AmdahlSumm
                 cpu_core_seconds: round2(acc.cpu_core_seconds),
                 peak_mem_used_mib: acc.peak_mem_used_mib,
                 peak_mem_delta_mib: acc.peak_mem_delta_mib,
+                peak_mem_shmem_mib: acc.peak_mem_shmem_mib,
                 disk_space_delta_mib: acc.disk_space_delta_mib,
                 disk_read_mib: round2(acc.disk_read_mib),
                 disk_write_mib: round2(acc.disk_write_mib),
+                disk_io_ms: acc.disk_io_ms,
                 net_rx_mib: round2(acc.net_rx_mib),
                 net_tx_mib: round2(acc.net_tx_mib),
             }

@@ -3,6 +3,7 @@
 //! Uses a tiny zero-dependency argument parser to keep the compressed release binary well under
 //! the 500 KiB `.zst` budget.
 
+use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -10,12 +11,13 @@ use std::process::ExitCode;
 
 use serde::Serialize;
 use xray_protocol::{
-    ApiStepsInput, BottleneckBadge, CollectorMeta, RunContextInput, Sample1Hz, SamplerRunOutput,
-    StageMarker, TelemetryLevel, WorkspaceForensics, XrayReport, SCHEMA_VERSION,
+    AnnotationEntry, ApiStepsInput, BottleneckBadge, CollectorMeta, DiskTransport, RunContextInput,
+    Sample1Hz, SamplerRunOutput, StageMarker, TelemetryLevel, WorkspaceForensics, XrayReport,
+    SCHEMA_VERSION,
 };
 use xray_report::{
-    build_report, diff_reports, parse_markers_text, render_diff_markdown, render_html_report,
-    render_markdown_summary, run_workspace_forensics, BuildReportInput,
+    build_report, diff_reports, parse_annotations_text, parse_markers_text, render_diff_markdown,
+    render_html_report, render_markdown_summary, run_workspace_forensics, BuildReportInput,
 };
 use xray_sampler::hardware::utc_now_ms;
 use xray_sampler::proc_parsers::format_rfc3339_utc_ms;
@@ -34,6 +36,7 @@ Commands:
   sample     Run background /proc, PSI, disk, net, and process-tree sampling
   forensics  Run bounded read-only workspace forensics (<100 ms budget)
   mark       Append a timestamped sub-stage marker to $XRAY_MARKER_FILE
+  annotate   Append structured key=value metadata to $XRAY_ANNOTATIONS_FILE
   diff       Compare two xray-report.json files (SKU-aware)
   report     Build canonical xray-report.json, Markdown summary, and HTML timeline
 
@@ -56,13 +59,17 @@ Usage: xray forensics --state-dir <DIR> [--workspace <DIR>] [--telemetry-level s
 const MARK_USAGE: &str = "\
 Usage: xray mark <LABEL> [--file <PATH>]
 ";
+const ANNOTATE_USAGE: &str = "\
+Usage: xray annotate <KEY=VALUE>... [--file <PATH>]
+";
 const DIFF_USAGE: &str = "\
 Usage: xray diff <BASE_JSON> <HEAD_JSON> [--format md|json] [--out <PATH>]
 ";
 const REPORT_USAGE: &str = "\
 Usage: xray report --state-dir <DIR> [--out-json <PATH>] [--out-md <PATH>] [--out-html <PATH>]
-                   [--markers <PATH>] [--api-steps <PATH>] [--context-json <PATH>]
-                   [--summary-title <STR>] [--workspace <DIR>] [--run-forensics]
+                   [--markers <PATH>] [--annotations <PATH>] [--api-steps <PATH>]
+                   [--context-json <PATH>] [--summary-title <STR>] [--workspace <DIR>]
+                   [--run-forensics]
 ";
 
 #[derive(Debug, PartialEq, Eq)]
@@ -97,6 +104,10 @@ enum CliAction {
         label: String,
         file: Option<PathBuf>,
     },
+    Annotate {
+        pairs: Vec<(String, String)>,
+        file: Option<PathBuf>,
+    },
     Diff {
         base_json: PathBuf,
         head_json: PathBuf,
@@ -113,6 +124,7 @@ struct ReportArgs {
     out_md: Option<PathBuf>,
     out_html: Option<PathBuf>,
     markers: Option<PathBuf>,
+    annotations: Option<PathBuf>,
     api_steps: Option<PathBuf>,
     context_json: Option<PathBuf>,
     summary_title: Option<String>,
@@ -123,8 +135,12 @@ struct ReportArgs {
 #[derive(Debug, Serialize)]
 struct InitSummary<'a> {
     cpu_model: &'a str,
+    cpu_sku_key: Option<&'a str>,
+    cpu_sku_tier: Option<&'a str>,
     logical_cpus: u32,
     root_disk: Option<&'a str>,
+    root_disk_transport: &'static str,
+    has_ephemeral_mnt: bool,
     kernel_release: &'a str,
     runner_worker_pid: Option<u32>,
     init_path: String,
@@ -198,6 +214,7 @@ fn main() -> ExitCode {
             telemetry_level,
         } => run_forensics(&state_dir, workspace.as_deref(), telemetry_level),
         CliAction::Mark { label, file } => run_mark(&label, file.as_deref()),
+        CliAction::Annotate { pairs, file } => run_annotate(&pairs, file.as_deref()),
         CliAction::Diff {
             base_json,
             head_json,
@@ -227,6 +244,7 @@ fn parse_cli_args(args: &[String]) -> Result<CliAction, String> {
         "sample" => parse_sample(&args[1..]),
         "forensics" => parse_forensics(&args[1..]),
         "mark" => parse_mark(&args[1..]),
+        "annotate" => parse_annotate(&args[1..]),
         "diff" => parse_diff(&args[1..]),
         "report" => parse_report(&args[1..]),
         other => Err(format!("unknown subcommand '{other}'")),
@@ -413,6 +431,39 @@ fn parse_mark(args: &[String]) -> Result<CliAction, String> {
     Ok(CliAction::Mark { label, file })
 }
 
+fn parse_annotate(args: &[String]) -> Result<CliAction, String> {
+    let mut pairs = Vec::new();
+    let mut file: Option<PathBuf> = None;
+    let mut iter = args.iter();
+
+    while let Some(raw) = iter.next() {
+        let (flag, inline) = split_flag(raw);
+        if flag == "-h" || flag == "--help" {
+            return Ok(CliAction::Help(ANNOTATE_USAGE));
+        }
+        if flag == "--file" {
+            file = Some(PathBuf::from(next_flag_value(flag, inline, &mut iter)?));
+            continue;
+        }
+        if raw.starts_with('-') {
+            return Err(format!("unknown option '{raw}' for annotate"));
+        }
+        let Some((k, v)) = raw.split_once('=') else {
+            return Err(format!("invalid annotation '{raw}' (expected KEY=VALUE)"));
+        };
+        let key = k.trim();
+        if key.is_empty() {
+            return Err(format!("empty annotation key in '{raw}'"));
+        }
+        pairs.push((key.to_string(), v.to_string()));
+    }
+
+    if pairs.is_empty() {
+        return Err("annotate requires at least one KEY=VALUE argument".to_string());
+    }
+    Ok(CliAction::Annotate { pairs, file })
+}
+
 fn parse_diff(args: &[String]) -> Result<CliAction, String> {
     let mut positionals: Vec<PathBuf> = Vec::new();
     let mut format = DiffFormat::Markdown;
@@ -464,6 +515,7 @@ fn parse_report(args: &[String]) -> Result<CliAction, String> {
     let mut out_md = None;
     let mut out_html = None;
     let mut markers = None;
+    let mut annotations = None;
     let mut api_steps = None;
     let mut context_json = None;
     let mut summary_title = None;
@@ -489,6 +541,9 @@ fn parse_report(args: &[String]) -> Result<CliAction, String> {
             }
             "--markers" => {
                 markers = Some(PathBuf::from(next_flag_value(flag, inline, &mut iter)?));
+            }
+            "--annotations" => {
+                annotations = Some(PathBuf::from(next_flag_value(flag, inline, &mut iter)?));
             }
             "--api-steps" => {
                 api_steps = Some(PathBuf::from(next_flag_value(flag, inline, &mut iter)?));
@@ -519,6 +574,7 @@ fn parse_report(args: &[String]) -> Result<CliAction, String> {
         out_md,
         out_html,
         markers,
+        annotations,
         api_steps,
         context_json,
         summary_title,
@@ -536,17 +592,23 @@ fn run_init(
     let init_path = state_dir.join("init.json");
     write_json_atomic(&init_path, &init)?;
 
-    let root_disk = init
+    let root_mount = init.storage.mounts.iter().find(|m| m.path == "/");
+    let root_disk = root_mount.and_then(|m| m.parent_block_dev.as_deref());
+    let root_disk_transport = root_mount.map_or("unknown", |m| transport_str(m.transport));
+    let has_ephemeral_mnt = init
         .storage
         .mounts
         .iter()
-        .find(|m| m.path == "/")
-        .and_then(|m| m.parent_block_dev.as_deref());
+        .any(|m| m.path == "/mnt" && m.is_ephemeral);
 
     let summary = InitSummary {
         cpu_model: &init.hardware.cpu_model,
+        cpu_sku_key: init.hardware.cpu_sku_key.as_deref(),
+        cpu_sku_tier: init.hardware.cpu_sku_tier.as_deref(),
         logical_cpus: init.hardware.logical_cpus,
         root_disk,
+        root_disk_transport,
+        has_ephemeral_mnt,
         kernel_release: &init.hardware.kernel_release,
         runner_worker_pid: init.runner_worker_pid,
         init_path: init_path.to_string_lossy().into_owned(),
@@ -629,6 +691,40 @@ fn run_mark(label: &str, file: Option<&Path>) -> Result<(), Box<dyn std::error::
     line.push('\n');
     let mut f = OpenOptions::new().create(true).append(true).open(&path)?;
     f.write_all(line.as_bytes())?;
+    Ok(())
+}
+
+fn run_annotate(
+    pairs: &[(String, String)],
+    file: Option<&Path>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let target = file.map(Path::to_path_buf).or_else(|| {
+        std::env::var_os("XRAY_ANNOTATIONS_FILE")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+    });
+    let Some(path) = target else {
+        eprintln!("xray annotate: XRAY_ANNOTATIONS_FILE not set; skipping annotations");
+        return Ok(());
+    };
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)?;
+        }
+    }
+    let ts_ms = utc_now_ms();
+    let mut buf = String::new();
+    for (key, value) in pairs {
+        let entry = AnnotationEntry {
+            ts_ms,
+            key: key.clone(),
+            value: value.clone(),
+        };
+        buf.push_str(&serde_json::to_string(&entry)?);
+        buf.push('\n');
+    }
+    let mut f = OpenOptions::new().create(true).append(true).open(&path)?;
+    f.write_all(buf.as_bytes())?;
     Ok(())
 }
 
@@ -729,6 +825,16 @@ fn run_report(args: ReportArgs) -> Result<(), Box<dyn std::error::Error>> {
         Vec::new()
     };
 
+    let annotations_path = args
+        .annotations
+        .clone()
+        .unwrap_or_else(|| args.state_dir.join("annotations.jsonl"));
+    let annotations: BTreeMap<String, String> = if annotations_path.exists() {
+        fs::read_to_string(&annotations_path).map_or_default(|t| parse_annotations_text(&t))
+    } else {
+        BTreeMap::new()
+    };
+
     let post_ended_at_utc = Some(format_rfc3339_utc_ms(utc_now_ms()));
     let report = build_report(BuildReportInput {
         init,
@@ -737,6 +843,7 @@ fn run_report(args: ReportArgs) -> Result<(), Box<dyn std::error::Error>> {
         forensics,
         api_steps,
         markers,
+        annotations,
         context,
         post_ended_at_utc,
     });
@@ -921,6 +1028,16 @@ fn write_text_atomic(path: &Path, text: &str) -> Result<(), Box<dyn std::error::
     Ok(())
 }
 
+const fn transport_str(t: DiskTransport) -> &'static str {
+    match t {
+        DiskTransport::Nvme => "nvme",
+        DiskTransport::Virtio => "virtio",
+        DiskTransport::ScsiOrVirtual => "scsi_or_virtual",
+        DiskTransport::Tmpfs => "tmpfs",
+        DiskTransport::Unknown => "unknown",
+    }
+}
+
 const fn bottleneck_snake_case(b: BottleneckBadge) -> &'static str {
     match b {
         BottleneckBadge::MemoryPsiPressure => "memory_psi_pressure",
@@ -1011,6 +1128,7 @@ mod tests {
                 "--out-html=/tmp/r.html",
                 "--markers",
                 "/tmp/m.jsonl",
+                "--annotations=/tmp/a.jsonl",
                 "--api-steps",
                 "/tmp/steps.json",
                 "--context-json=/tmp/ctx.json",
@@ -1026,6 +1144,7 @@ mod tests {
                 out_md: Some(PathBuf::from("/tmp/r.md")),
                 out_html: Some(PathBuf::from("/tmp/r.html")),
                 markers: Some(PathBuf::from("/tmp/m.jsonl")),
+                annotations: Some(PathBuf::from("/tmp/a.jsonl")),
                 api_steps: Some(PathBuf::from("/tmp/steps.json")),
                 context_json: Some(PathBuf::from("/tmp/ctx.json")),
                 summary_title: Some("My Title".to_string()),
@@ -1041,6 +1160,26 @@ mod tests {
                 file: Some(PathBuf::from("/tmp/m.jsonl")),
             }
         );
+
+        assert_eq!(
+            parse_cli_args(&s(&[
+                "annotate",
+                "cache_hit=true",
+                "restored_key=k=v",
+                "--file=/tmp/a.jsonl"
+            ]))
+            .unwrap(),
+            CliAction::Annotate {
+                pairs: vec![
+                    ("cache_hit".to_string(), "true".to_string()),
+                    ("restored_key".to_string(), "k=v".to_string()),
+                ],
+                file: Some(PathBuf::from("/tmp/a.jsonl")),
+            }
+        );
+        assert!(parse_cli_args(&s(&["annotate", "noequals"])).is_err());
+        assert!(parse_cli_args(&s(&["annotate", "=empty"])).is_err());
+        assert!(parse_cli_args(&s(&["annotate"])).is_err());
 
         assert_eq!(
             parse_cli_args(&s(&[

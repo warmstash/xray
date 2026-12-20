@@ -1,11 +1,12 @@
 //! Step boundary alignment (GitHub Jobs API onto `Runner.Worker` windows), sub-stage splitting,
 //! sample rollups, grouped tool attribution, and failure autopsy.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use xray_protocol::{
-    ApiStepRecord, ApiStepsInput, BottleneckBadge, FailureAutopsy, PhaseBucket, ProcessSpan,
-    Sample1Hz, StageMarker, StepNameSource, StepSummary, StepWindow, ToolRollup,
+    ApiStepRecord, ApiStepsInput, BottleneckBadge, DiskDevSummary, DiskTransport, FailureAutopsy,
+    MountInfo, NetIfaceSummary, PhaseBucket, ProcessSpan, Sample1Hz, StageMarker, StepNameSource,
+    StepSummary, StepWindow, ToolRollup,
 };
 
 use crate::badges::classify_bottleneck_badge;
@@ -25,6 +26,7 @@ pub struct AlignStepsInput<'a> {
     pub api_steps: Option<&'a ApiStepsInput>,
     pub markers: &'a [StageMarker],
     pub samples: &'a [Sample1Hz],
+    pub mounts: &'a [MountInfo],
 }
 
 #[derive(Debug, Clone)]
@@ -100,6 +102,7 @@ pub fn align_and_rollup_steps(input: &AlignStepsInput<'_>) -> (StepNameSource, V
                 input.samples,
                 input.sample_interval_ms,
                 input.logical_cpus,
+                input.mounts,
             )
         })
         .collect();
@@ -377,6 +380,7 @@ fn rollup_step(
     samples: &[Sample1Hz],
     sample_interval_ms: u64,
     logical_cpus: u32,
+    mounts: &[MountInfo],
 ) -> StepSummary {
     let duration_ms = st.end_ms.saturating_sub(st.start_ms);
     let bucket = st.bucket_override.unwrap_or_else(|| {
@@ -420,6 +424,8 @@ fn rollup_step(
         peak_mem_delta_mib: 0,
         min_mem_avail_mib: 0,
         peak_swap_used_mib: 0,
+        peak_mem_shmem_mib: 0,
+        peak_mem_dirty_mib: 0,
         psi_cpu_some_avg_pct: None,
         psi_mem_some_avg_pct: None,
         psi_mem_full_max_pct: None,
@@ -427,12 +433,17 @@ fn rollup_step(
         psi_io_full_max_pct: None,
         disk_read_mib: 0.0,
         disk_write_mib: 0.0,
+        disk_read_ops: 0,
+        disk_write_ops: 0,
+        disk_io_ms: 0,
         disk_io_util_avg_pct: 0.0,
+        disk_devices: Vec::new(),
         disk_space_delta_mib: 0,
         peak_disk_space_delta_mib: 0,
         min_root_avail_mib: None,
         net_rx_mib: 0.0,
         net_tx_mib: 0.0,
+        net_interfaces: Vec::new(),
         bottleneck_badge: BottleneckBadge::None,
         observed_commands: st.observed_commands,
         is_substage: st.is_substage,
@@ -451,6 +462,8 @@ fn rollup_step(
         let mut peak_mem = 0u64;
         let mut min_avail = u64::MAX;
         let mut peak_swap = 0u64;
+        let mut peak_shmem = 0u64;
+        let mut peak_dirty = 0u64;
         let mut sum_disk_util = 0.0;
         let mut sum_disk_r = 0.0;
         let mut sum_disk_w = 0.0;
@@ -481,6 +494,8 @@ fn rollup_step(
             peak_mem = peak_mem.max(s.mem_used_mib);
             min_avail = min_avail.min(s.mem_avail_mib);
             peak_swap = peak_swap.max(s.swap_used_mib);
+            peak_shmem = peak_shmem.max(s.mem_shmem_mib);
+            peak_dirty = peak_dirty.max(s.mem_dirty_mib);
             sum_disk_util += s.disk_io_util_pct;
             sum_disk_r += s.disk_read_kib_s as f64;
             sum_disk_w += s.disk_write_kib_s as f64;
@@ -526,6 +541,44 @@ fn rollup_step(
             .fold(start_avail, u64::min);
         let min_root = step_samples.iter().map(|s| s.root_avail_mib).min();
 
+        let disk_devices = aggregate_disk_devices(&step_samples, mounts);
+        let net_interfaces = aggregate_net_interfaces(&step_samples);
+        let (disk_read_mib, disk_write_mib, disk_read_ops, disk_write_ops, disk_io_ms) =
+            if disk_devices.is_empty() {
+                (
+                    round2(sum_disk_r * interval_s / 1024.0),
+                    round2(sum_disk_w * interval_s / 1024.0),
+                    0,
+                    0,
+                    0,
+                )
+            } else {
+                (
+                    round2(disk_devices.iter().map(|d| d.read_mib).sum()),
+                    round2(disk_devices.iter().map(|d| d.write_mib).sum()),
+                    disk_devices
+                        .iter()
+                        .fold(0u64, |acc, d| acc.saturating_add(d.read_ops)),
+                    disk_devices
+                        .iter()
+                        .fold(0u64, |acc, d| acc.saturating_add(d.write_ops)),
+                    disk_devices
+                        .iter()
+                        .fold(0u64, |acc, d| acc.saturating_add(d.io_ms)),
+                )
+            };
+        let (net_rx_mib, net_tx_mib) = if net_interfaces.is_empty() {
+            (
+                round2(sum_net_rx * interval_s / 1024.0),
+                round2(sum_net_tx * interval_s / 1024.0),
+            )
+        } else {
+            (
+                round2(net_interfaces.iter().map(|n| n.rx_mib).sum()),
+                round2(net_interfaces.iter().map(|n| n.tx_mib).sum()),
+            )
+        };
+
         summary.avg_active_cores = round2(avg_active);
         summary.p95_active_cores = round2(active_vals[p95_idx]);
         summary.cpu_core_seconds = round2(avg_active * (duration_ms as f64 / 1000.0));
@@ -539,6 +592,8 @@ fn rollup_step(
         summary.peak_mem_delta_mib = peak_mem as i64 - start_mem as i64;
         summary.min_mem_avail_mib = if min_avail == u64::MAX { 0 } else { min_avail };
         summary.peak_swap_used_mib = peak_swap;
+        summary.peak_mem_shmem_mib = peak_shmem;
+        summary.peak_mem_dirty_mib = peak_dirty;
         summary.psi_cpu_some_avg_pct =
             (psi_cpu_n > 0).then(|| round2(psi_cpu_sum / f64::from(psi_cpu_n)));
         summary.psi_mem_some_avg_pct =
@@ -547,14 +602,19 @@ fn rollup_step(
         summary.psi_io_some_avg_pct =
             (psi_io_some_n > 0).then(|| round2(psi_io_some_sum / f64::from(psi_io_some_n)));
         summary.psi_io_full_max_pct = psi_io_full_max.map(round2);
-        summary.disk_read_mib = round2(sum_disk_r * interval_s / 1024.0);
-        summary.disk_write_mib = round2(sum_disk_w * interval_s / 1024.0);
+        summary.disk_read_mib = disk_read_mib;
+        summary.disk_write_mib = disk_write_mib;
+        summary.disk_read_ops = disk_read_ops;
+        summary.disk_write_ops = disk_write_ops;
+        summary.disk_io_ms = disk_io_ms;
         summary.disk_io_util_avg_pct = round2(sum_disk_util / n);
+        summary.disk_devices = disk_devices;
         summary.disk_space_delta_mib = start_avail as i64 - end_avail as i64;
         summary.peak_disk_space_delta_mib = (start_avail as i64 - min_avail_disk as i64).max(0);
         summary.min_root_avail_mib = min_root;
-        summary.net_rx_mib = round2(sum_net_rx * interval_s / 1024.0);
-        summary.net_tx_mib = round2(sum_net_tx * interval_s / 1024.0);
+        summary.net_rx_mib = net_rx_mib;
+        summary.net_tx_mib = net_tx_mib;
+        summary.net_interfaces = net_interfaces;
         summary.bottleneck_badge = classify_bottleneck_badge(&summary, logical_cpus);
     }
 
@@ -845,6 +905,75 @@ fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
     let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
     era * 146_097 + doe as i64 - 719_468
+}
+
+/// Aggregates per-device block I/O totals across the supplied samples.
+#[must_use]
+pub fn aggregate_disk_devices(samples: &[&Sample1Hz], mounts: &[MountInfo]) -> Vec<DiskDevSummary> {
+    let mut totals: BTreeMap<String, (u64, u64, u64, u64, u64)> = BTreeMap::new();
+    for s in samples {
+        for d in &s.disk_devs {
+            let entry = totals.entry(d.dev.clone()).or_insert((0, 0, 0, 0, 0));
+            entry.0 = entry.0.saturating_add(d.read_kib);
+            entry.1 = entry.1.saturating_add(d.write_kib);
+            entry.2 = entry.2.saturating_add(d.read_ops);
+            entry.3 = entry.3.saturating_add(d.write_ops);
+            entry.4 = entry.4.saturating_add(d.io_ms);
+        }
+    }
+    totals
+        .into_iter()
+        .map(
+            |(device, (read_kib, write_kib, read_ops, write_ops, io_ms))| DiskDevSummary {
+                transport: resolve_dev_transport(&device, mounts),
+                device,
+                read_mib: round2(read_kib as f64 / 1024.0),
+                write_mib: round2(write_kib as f64 / 1024.0),
+                read_ops,
+                write_ops,
+                io_ms,
+            },
+        )
+        .collect()
+}
+
+/// Aggregates per-interface network I/O totals across the supplied samples.
+#[must_use]
+pub fn aggregate_net_interfaces(samples: &[&Sample1Hz]) -> Vec<NetIfaceSummary> {
+    let mut totals: BTreeMap<String, (u64, u64)> = BTreeMap::new();
+    for s in samples {
+        for n in &s.net_ifaces {
+            let entry = totals.entry(n.iface.clone()).or_insert((0, 0));
+            entry.0 = entry.0.saturating_add(n.rx_kib);
+            entry.1 = entry.1.saturating_add(n.tx_kib);
+        }
+    }
+    totals
+        .into_iter()
+        .map(|(iface, (rx_kib, tx_kib))| NetIfaceSummary {
+            iface,
+            rx_mib: round2(rx_kib as f64 / 1024.0),
+            tx_mib: round2(tx_kib as f64 / 1024.0),
+        })
+        .collect()
+}
+
+fn resolve_dev_transport(device: &str, mounts: &[MountInfo]) -> DiskTransport {
+    if let Some(m) = mounts
+        .iter()
+        .find(|m| m.parent_block_dev.as_deref() == Some(device))
+    {
+        return m.transport;
+    }
+    if device.starts_with("nvme") {
+        DiskTransport::Nvme
+    } else if device.starts_with("vd") {
+        DiskTransport::Virtio
+    } else if device.starts_with("sd") || device.starts_with("xvd") {
+        DiskTransport::ScsiOrVirtual
+    } else {
+        DiskTransport::Unknown
+    }
 }
 
 fn round2(v: f64) -> f64 {

@@ -423,6 +423,8 @@ fn take_sample(
         mem_avail_mib: mem.mem_avail_mib,
         mem_cached_mib: mem.mem_cached_mib,
         mem_dirty_mib: mem.mem_dirty_mib,
+        mem_shmem_mib: mem.mem_shmem_mib,
+        mem_writeback_mib: mem.mem_writeback_mib,
         swap_used_mib: mem.swap_used_mib,
         psi_cpu_some_pct,
         psi_mem_some_pct,
@@ -439,6 +441,8 @@ fn take_sample(
         root_avail_mib,
         workspace_avail_mib,
         mnt_avail_mib,
+        disk_devs: disk_delta.devices,
+        net_ifaces: net_delta.ifaces,
     };
 
     (sample, curr)

@@ -145,4 +145,4 @@ jobs:
       - name: Run API and binary unit tests
         working-directory: action
         shell: bash
-        run: node scripts/run-tests.mjs tests/api.test.ts
+        run: node scripts/run-tests.mjs tests/api.test.ts tests/artifact.test.ts

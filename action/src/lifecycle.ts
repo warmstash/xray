@@ -2,11 +2,13 @@ import { execFileSync, spawn } from "node:child_process";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { fetchJobSteps } from "./api";
+import { uploadReportArtifact } from "./artifact";
 import { detectLinuxTarget, locateOrInstallXray } from "./binary";
 import { loadConfig, resolveOutputPaths, resolveStateDir } from "./config";
 import * as core from "./core";
 import {
   emitHardwareOutputs,
+  type HardwareOutputs,
   runFallbackMain,
   runFallbackPost,
   runFallbackPre,
@@ -23,42 +25,38 @@ export interface LifecycleOverrides {
   fetchImpl?: typeof fetch;
 }
 
-interface InitSummaryJson {
-  cpu_model?: string;
-  logical_cpus?: number;
-  root_disk?: string | null;
-  kernel_release?: string;
-}
-
-interface ReportSummaryJson {
-  report_json_path: string;
-  report_md_path: string;
-  report_html_path?: string;
-  avg_active_cores: number;
-  peak_mem_used_mib: number;
-  min_root_avail_mib: number | null;
-  net_rx_mib: number;
-  net_tx_mib: number;
-  top_bottleneck: string;
-  findings_count: number;
-}
-
-function readInitOutputs(stateDir: string): InitSummaryJson | null {
+function readInitOutputs(stateDir: string): HardwareOutputs | null {
   try {
     const raw = JSON.parse(
       fs.readFileSync(path.join(stateDir, "init.json"), "utf8"),
     ) as {
-      hardware?: { cpu_model?: string; logical_cpus?: number; kernel_release?: string };
-      storage?: { mounts?: Array<{ path?: string; parent_block_dev?: string | null }> };
+      hardware?: {
+        cpu_model?: string;
+        cpu_sku_key?: string | null;
+        cpu_sku_tier?: string | null;
+        logical_cpus?: number;
+        kernel_release?: string;
+      };
+      storage?: {
+        mounts?: Array<{
+          path?: string;
+          parent_block_dev?: string | null;
+          transport?: string;
+          is_ephemeral?: boolean;
+        }>;
+      };
     };
-    const rootDisk =
-      raw.storage?.mounts?.find((m) => m.path === "/")?.parent_block_dev ??
-      "unknown";
+    const mounts = raw.storage?.mounts ?? [];
+    const rootMount = mounts.find((m) => m.path === "/");
     return {
-      cpu_model: raw.hardware?.cpu_model ?? "unknown",
-      logical_cpus: raw.hardware?.logical_cpus ?? 1,
-      root_disk: rootDisk,
-      kernel_release: raw.hardware?.kernel_release ?? "unknown",
+      cpuModel: raw.hardware?.cpu_model ?? "unknown",
+      cpuCores: raw.hardware?.logical_cpus ?? 1,
+      rootDisk: rootMount?.parent_block_dev ?? "unknown",
+      kernelVersion: raw.hardware?.kernel_release ?? "unknown",
+      cpuSkuKey: raw.hardware?.cpu_sku_key ?? "unknown",
+      cpuSkuTier: raw.hardware?.cpu_sku_tier ?? "unknown",
+      rootDiskTransport: rootMount?.transport ?? "unknown",
+      hasEphemeralMnt: mounts.some((m) => m.path === "/mnt" && m.is_ephemeral === true),
     };
   } catch {
     return null;
@@ -122,6 +120,7 @@ export async function runPre(overrides: LifecycleOverrides = {}): Promise<void> 
     child.unref();
 
     core.exportVariable("XRAY_MARKER_FILE", path.join(stateDir, "markers.jsonl"));
+    core.exportVariable("XRAY_ANNOTATIONS_FILE", path.join(stateDir, "annotations.jsonl"));
     core.exportVariable("WARMSTASH_XRAY_BIN", xrayBin);
     if (path.basename(xrayBin) === "xray") {
       core.addPath(path.dirname(xrayBin));
@@ -156,11 +155,9 @@ export function runMain(): void {
     if (!init) {
       return;
     }
-    emitHardwareOutputs(
-      init.cpu_model ?? "unknown",
-      init.logical_cpus ?? 1,
-      init.root_disk ?? "unknown",
-      init.kernel_release ?? "unknown",
+    emitHardwareOutputs(init);
+    core.info(
+      `xray: ${init.cpuModel} (${init.cpuCores} vCPU, ${init.cpuSkuKey}) · / on ${init.rootDisk} (${init.rootDiskTransport}) · kernel ${init.kernelVersion}`,
     );
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
@@ -219,7 +216,10 @@ export async function runPost(overrides: LifecycleOverrides = {}): Promise<void>
       return;
     }
     if (core.getState("xray_mode") === "fallback") {
-      runFallbackPost(stateDir, config);
+      const files = runFallbackPost(stateDir, config);
+      if (config.artifactName && files.length > 0) {
+        await maybeUploadArtifact(config.artifactName, config.artifactRetentionDays, files, overrides.fetchImpl);
+      }
       return;
     }
 
@@ -316,12 +316,7 @@ export async function runPost(overrides: LifecycleOverrides = {}): Promise<void>
 
     const init = readInitOutputs(stateDir);
     if (init) {
-      emitHardwareOutputs(
-        init.cpu_model ?? "unknown",
-        init.logical_cpus ?? 1,
-        init.root_disk ?? "unknown",
-        init.kernel_release ?? "unknown",
-      );
+      emitHardwareOutputs(init);
     }
     core.setOutput("report-json-path", summary.report_json_path);
     core.setOutput("report-md-path", summary.report_md_path);
@@ -338,8 +333,59 @@ export async function runPost(overrides: LifecycleOverrides = {}): Promise<void>
     core.info(
       `xray: avg ${summary.avg_active_cores} cores, peak ${summary.peak_mem_used_mib} MiB RAM, ${summary.findings_count} finding(s), top=${summary.top_bottleneck}`,
     );
+
+    if (config.artifactName) {
+      const uploadFiles = [summary.report_json_path, summary.report_md_path];
+      if (summary.report_html_path) {
+        uploadFiles.push(summary.report_html_path);
+      }
+      await maybeUploadArtifact(
+        config.artifactName,
+        config.artifactRetentionDays,
+        uploadFiles,
+        overrides.fetchImpl,
+      );
+    }
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
     core.info(`xray: post failed open (${msg})`);
+  }
+}
+
+interface ReportSummaryJson {
+  report_json_path: string;
+  report_md_path: string;
+  report_html_path?: string;
+  avg_active_cores: number;
+  peak_mem_used_mib: number;
+  min_root_avail_mib: number | null;
+  net_rx_mib: number;
+  net_tx_mib: number;
+  top_bottleneck: string;
+  findings_count: number;
+}
+
+async function maybeUploadArtifact(
+  artifactName: string,
+  retentionDays: number,
+  filePaths: string[],
+  fetchImpl?: typeof fetch,
+): Promise<void> {
+  try {
+    const uploaded = await uploadReportArtifact({
+      artifactName,
+      filePaths,
+      retentionDays,
+      fetchImpl,
+    });
+    if (uploaded) {
+      core.setOutput("artifact-id", uploaded.artifactId);
+      core.info(
+        `xray: uploaded artifact "${artifactName}" (id=${uploaded.artifactId}, ${uploaded.fileCount} file(s), ${uploaded.sizeBytes} B)`,
+      );
+    }
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    core.info(`xray: artifact upload failed open (${msg})`);
   }
 }

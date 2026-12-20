@@ -202,10 +202,19 @@ fn render_hardware_and_gauges(out: &mut String, report: &XrayReport, kpi: &KpiSu
     }
     let _ = writeln!(
         out,
-        "- **Step Source:** `{}` · **Telemetry:** `{}`\n",
+        "- **Step Source:** `{}` · **Telemetry:** `{}`",
         step_source_label(report.run_context.step_name_source),
         telemetry_level_label(report.telemetry_level),
     );
+    if !report.annotations.is_empty() {
+        let pairs: Vec<String> = report
+            .annotations
+            .iter()
+            .map(|(k, v)| format!("`{}={}`", escape_code(k), escape_code(v)))
+            .collect();
+        let _ = writeln!(out, "- **Annotations:** {}", pairs.join(" · "));
+    }
+    let _ = writeln!(out);
 
     let cpus = f64::from(report.hardware.logical_cpus.max(1));
     let cpu_peak_pct = (kpi.p95_active_cores / cpus * 100.0).clamp(0.0, 100.0);
@@ -988,9 +997,18 @@ fn render_storage_and_forensics_details(out: &mut String, report: &XrayReport) {
             .unwrap_or("virtual");
         let fs = m.fs_type.as_deref().unwrap_or("unknown");
         let eph = if m.is_ephemeral { ", ephemeral" } else { "" };
+        let rot = match m.rotational {
+            Some(false) => ", SSD",
+            Some(true) => ", HDD",
+            None => "",
+        };
+        let sched = m
+            .scheduler
+            .as_deref()
+            .map_or_else(String::new, |s| format!(", sched={}", escape_code(s)));
         let _ = writeln!(
             out,
-            "- `{}` → `{}` (`{}`, `{}`{eph}), `{}` total, `{}` start / `{}` min / `{}` end free",
+            "- `{}` → `{}` (`{}`, `{}`{eph}{rot}{sched}), `{}` total, `{}` start / `{}` min / `{}` end free",
             escape_code(&m.path),
             escape_code(dev),
             escape_code(fs),
@@ -1000,6 +1018,43 @@ fn render_storage_and_forensics_details(out: &mut String, report: &XrayReport) {
             fmt_mib(m.min_avail_mib),
             fmt_mib(m.end_avail_mib),
         );
+    }
+    if !report.disk_devices.is_empty() {
+        let _ = writeln!(out, "\n**Per-Device Disk I/O**\n");
+        let _ = writeln!(
+            out,
+            "| Device | Transport | Read (Ops) | Write (Ops) | Active io_ms |"
+        );
+        let _ = writeln!(out, "| :--- | :--- | ---: | ---: | ---: |");
+        for d in &report.disk_devices {
+            let _ = writeln!(
+                out,
+                "| `{}` | `{}` | `{}` ({}) | `{}` ({}) | `{} ms` |",
+                escape_code(&d.device),
+                transport_label(d.transport),
+                fmt_mib_f(d.read_mib),
+                d.read_ops,
+                fmt_mib_f(d.write_mib),
+                d.write_ops,
+                d.io_ms,
+            );
+        }
+        let _ = writeln!(out);
+    }
+    if !report.net_interfaces.is_empty() {
+        let parts: Vec<String> = report
+            .net_interfaces
+            .iter()
+            .map(|n| {
+                format!(
+                    "`{}` (`{}` RX / `{}` TX)",
+                    escape_code(&n.iface),
+                    fmt_mib_f(n.rx_mib),
+                    fmt_mib_f(n.tx_mib),
+                )
+            })
+            .collect();
+        let _ = writeln!(out, "- Per-interface network totals: {}", parts.join(" · "));
     }
     if !report.storage.network_interfaces.is_empty() {
         let ifaces: Vec<String> = report

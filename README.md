@@ -19,9 +19,10 @@ On macOS and Windows matrix runners, `xray` gracefully emits a basic hardware/du
 
 ## Capabilities
 
-- **Stage Footprint & Amdahl Breakdown:** CPU (`Avg Cores` · `Core-s`), Peak RAM (`+Δ`), Storage `Δ` (`/` and distinct `/mnt` / workspace mounts), Disk R/W, and Net RX/TX per stage (`Cache Restore` and `Cache Save` split cleanly).
+- **Stage Footprint & Amdahl Breakdown:** CPU (`Avg Cores` · `Core-s`), Peak RAM (`+Δ`, `Shmem`, `Dirty`), Storage `Δ` (`/` and distinct `/mnt` / workspace mounts), per-device Disk R/W + `ops` + `io_ms`, and per-interface Net RX/TX per stage (`Cache Restore` and `Cache Save` split cleanly).
 - **Visual-First Summary & Mermaid Charts:** Directly visible Mermaid `pie`, `gantt` execution waterfall, Stage Footprint `xychart-beta` bars (0-based added storage with reclaimed callout), and single-metric Resource Curves, plus inline capacity gauges and compact ASCII sparklines tucked inside `<details>`.
-- **Sub-Stage Markers (`xray mark`):** On Linux runners, `warmstash/xray` exports `$XRAY_MARKER_FILE` and adds `xray` to `PATH` so monolithic `run:` steps can record named phases (`xray mark "compile"`).
+- **Sub-Stage Markers & Annotations (`xray mark`, `xray annotate`):** On Linux runners, `warmstash/xray` exports `$XRAY_MARKER_FILE` / `$XRAY_ANNOTATIONS_FILE` and adds `xray` to `PATH` so steps can record named phases and structured `key=value` metadata in `xray-report.json`.
+- **Output-Driven Gating & Post Artifact Upload:** `main` emits `cpu-model`, `cpu-cores`, `cpu-sku-key`, `cpu-sku-tier`, `root-disk`, `root-disk-transport`, `has-ephemeral-mnt`, and `kernel-version`; opt-in `artifact-name` uploads `xray-report.json`, `xray-summary.md`, and `xray-report.html` directly during `post` (zero runtime dependencies, Artifacts v4 Twirp + BlockBlob PUT).
 - **Grouped Tool Rollups & Failure Autopsy:** Aggregates child processes by `(step, comm)` with Disk R/W and promotes a trailing-10s `Failure Autopsy` banner on failed jobs.
 - **SKU-Aware Local Diff (`xray diff`) & Self-Contained HTML:** Emits zero-CDN `xray-report.html` (`write-html: true`, `report-html-path` output) and compares any two JSON reports via `xray diff base.json head.json`.
 - **Fast Live E2E Harness:** [live-e2e.yml](.github/workflows/live-e2e.yml) verifies real multi-stage CPU/RAM/Disk `+/-` attribution, `xray mark`, `xray diff`, Failure Autopsy, and live `uses: warmstash/xray@v1` dogfooding across `ubuntu-24.04`, `ubuntu-24.04-arm`, `macos-15`, and `windows-latest`.
@@ -34,7 +35,7 @@ On macOS and Windows matrix runners, `xray` gracefully emits a basic hardware/du
 - `crates/xray-protocol`: Canonical `schema_version: "1.0"` structs and handoff state types.
 - `crates/xray-sampler`: Linux `/proc`, `/sys`, PSI, `statvfs`, `CONFIG_PROC_CHILDREN` subtree tracking, strict allowlist-only `argv` redactor, and background daemon.
 - `crates/xray-report`: Bounded `<100 ms` workspace forensics, step alignment, sub-stage marker splitting, stage footprint & Amdahl breakdown, 7 bottleneck badges, grouped tool rollups, Failure Autopsy, deterministic rules `XRAY-001`–`XRAY-013`, Markdown + Mermaid renderer, `diff`, and standalone HTML report.
-- `crates/xray-cli`: Zero-dependency CLI binary (`init`, `sample`, `forensics`, `mark`, `diff`, `report`, `<500 KiB .zst`).
+- `crates/xray-cli`: Zero-dependency CLI binary (`init`, `sample`, `forensics`, `mark`, `annotate`, `diff`, `report`, `<500 KiB .zst`).
 - `.github/workflows/`: `ci.yml`, `live-e2e.yml`, and static musl `release.yml`.
 
 ## Verification

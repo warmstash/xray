@@ -104,6 +104,7 @@ const xrayBin = wenv["WARMSTASH_XRAY_BIN"] || absBin;
 const tmpBlob = path.join(work, "alloc-256m.bin");
 
 // Stage 1: CPU burst across two worker processes.
+execFileSync(xrayBin, ["annotate", "e2e_phase=head", "cache_hit=true"], { env: wenv });
 execFileSync(xrayBin, ["mark", "cpu-burst"], { env: wenv });
 const cpuScript =
   "import time; end=time.time()+3.5\nwhile time.time()<end:\n sum(range(5000))\n";
@@ -214,6 +215,14 @@ assert.ok(
   md.includes("Space reclaimed:") || md.includes("Storage Reclaimed by Stage"),
   "missing reclaimed storage indicator",
 );
+assert.equal(report.annotations?.e2e_phase, "head", "missing e2e_phase annotation");
+assert.equal(report.annotations?.cache_hit, "true", "missing cache_hit annotation");
+assert.ok(Array.isArray(report.disk_devices), "missing disk_devices array");
+assert.ok(
+  allocStage.disk_read_ops !== undefined && allocStage.disk_write_ops !== undefined,
+  "missing per-step disk op counters",
+);
+assert.ok(md.includes("e2e_phase"), "missing annotation in rendered markdown");
 assert.ok(!md.includes("\x1b"), "ANSI escape leaked into summary");
 assert.ok(
   html.includes('<script id="xray-data" type="application/json">'),

@@ -56,16 +56,26 @@ export function readFallbackInit(stateDir: string): FallbackInit | null {
   }
 }
 
-export function emitHardwareOutputs(
-  cpuModel: string,
-  cpuCores: number,
-  rootDisk: string,
-  kernelVersion: string,
-): void {
-  core.setOutput("cpu-model", cpuModel);
-  core.setOutput("cpu-cores", String(cpuCores));
-  core.setOutput("root-disk", rootDisk);
-  core.setOutput("kernel-version", kernelVersion);
+export interface HardwareOutputs {
+  cpuModel: string;
+  cpuCores: number;
+  rootDisk: string;
+  kernelVersion: string;
+  cpuSkuKey: string;
+  cpuSkuTier: string;
+  rootDiskTransport: string;
+  hasEphemeralMnt: boolean;
+}
+
+export function emitHardwareOutputs(hw: HardwareOutputs): void {
+  core.setOutput("cpu-model", hw.cpuModel);
+  core.setOutput("cpu-cores", String(hw.cpuCores));
+  core.setOutput("root-disk", hw.rootDisk);
+  core.setOutput("kernel-version", hw.kernelVersion);
+  core.setOutput("cpu-sku-key", hw.cpuSkuKey);
+  core.setOutput("cpu-sku-tier", hw.cpuSkuTier);
+  core.setOutput("root-disk-transport", hw.rootDiskTransport);
+  core.setOutput("has-ephemeral-mnt", hw.hasEphemeralMnt ? "true" : "false");
 }
 
 export function runFallbackMain(stateDir: string): void {
@@ -73,19 +83,26 @@ export function runFallbackMain(stateDir: string): void {
   if (!init) {
     return;
   }
-  emitHardwareOutputs(
-    init.cpuModel,
-    init.cpuCores,
-    "unknown",
-    init.kernelRelease,
+  emitHardwareOutputs({
+    cpuModel: init.cpuModel,
+    cpuCores: init.cpuCores,
+    rootDisk: "unknown",
+    kernelVersion: init.kernelRelease,
+    cpuSkuKey: "unknown",
+    cpuSkuTier: "unknown",
+    rootDiskTransport: "unknown",
+    hasEphemeralMnt: false,
+  });
+  core.info(
+    `xray: ${init.cpuModel} (${init.cpuCores} vCPU, unknown) · / on unknown (unknown) · kernel ${init.kernelRelease}`,
   );
 }
 
-export function runFallbackPost(stateDir: string, config: ActionConfig): void {
+export function runFallbackPost(stateDir: string, config: ActionConfig): string[] {
   const init = readFallbackInit(stateDir);
   if (!init) {
     core.info("xray: fallback-init.json missing; skipping fallback summary");
-    return;
+    return [];
   }
   const endedMs = Date.now();
   const durationMs = Math.max(0, endedMs - init.preStartedAtMs);
@@ -201,12 +218,16 @@ export function runFallbackPost(stateDir: string, config: ActionConfig): void {
     core.appendSummary(md);
   }
 
-  emitHardwareOutputs(
-    init.cpuModel,
-    init.cpuCores,
-    "unknown",
-    init.kernelRelease,
-  );
+  emitHardwareOutputs({
+    cpuModel: init.cpuModel,
+    cpuCores: init.cpuCores,
+    rootDisk: "unknown",
+    kernelVersion: init.kernelRelease,
+    cpuSkuKey: "unknown",
+    cpuSkuTier: "unknown",
+    rootDiskTransport: "unknown",
+    hasEphemeralMnt: false,
+  });
   core.setOutput("report-json-path", reportJsonPath);
   core.setOutput("report-md-path", reportMdPath);
   core.setOutput("avg-active-cores", "0");
@@ -216,4 +237,5 @@ export function runFallbackPost(stateDir: string, config: ActionConfig): void {
   core.setOutput("net-tx-mib", "0");
   core.setOutput("top-bottleneck", "none");
   core.setOutput("findings-count", "0");
+  return [reportJsonPath, reportMdPath];
 }
