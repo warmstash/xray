@@ -11,6 +11,8 @@ export interface ApiStepRecord {
 
 export interface ApiStepsInput {
   job_name?: string;
+  runner_labels?: string[];
+  runner_group?: string;
   steps: ApiStepRecord[];
 }
 
@@ -29,6 +31,8 @@ export interface FetchJobStepsOptions {
 interface RawJob {
   name?: string;
   runner_name?: string | null;
+  runner_group_name?: string | null;
+  labels?: string[] | null;
   status?: string;
   started_at?: string | null;
   steps?: Array<{
@@ -99,8 +103,17 @@ export async function fetchJobSteps(
         completed_at: s.completed_at ?? undefined,
       });
     }
+    const runnerLabels = Array.isArray(matched.labels)
+      ? matched.labels.filter((l): l is string => typeof l === "string" && l.trim().length > 0)
+      : [];
+    const runnerGroup =
+      typeof matched.runner_group_name === "string" && matched.runner_group_name.trim().length > 0
+        ? matched.runner_group_name
+        : undefined;
     return {
       job_name: matched.name,
+      runner_labels: runnerLabels,
+      runner_group: runnerGroup,
       steps,
     };
   } catch (err) {

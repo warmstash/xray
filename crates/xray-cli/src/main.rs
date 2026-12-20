@@ -167,6 +167,8 @@ struct ReportCliSummary {
     net_tx_mib: f64,
     top_bottleneck: String,
     findings_count: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    runner_provider: Option<String>,
 }
 
 fn main() -> ExitCode {
@@ -921,6 +923,7 @@ fn run_report(args: ReportArgs) -> Result<(), Box<dyn std::error::Error>> {
         net_tx_mib,
         top_bottleneck,
         findings_count: report.findings.len(),
+        runner_provider: report.run_context.runner_provider.clone(),
     };
     println!("{}", serde_json::to_string(&summary)?);
     Ok(())
@@ -981,6 +984,27 @@ fn fallback_sampler_output(started_at_ms: u64, samples: &[Sample1Hz]) -> Sampler
 
 /// Overlays only fixed allowlisted GitHub Actions metadata environment variables.
 fn overlay_gha_env(ctx: &mut RunContextInput) {
+    // Record ONLY key presence (never values) for allowlisted non-secret runner provider markers.
+    const PROVIDER_ENV_KEYS: &[&str] = &[
+        "BLACKSMITH_ENV",
+        "BLACKSMITH_REGION",
+        "STICKYDISK_MOUNT",
+        "NSC_CACHE_PATH",
+        "NSC_RUNNER_ID",
+        "RUNS_ON_RUNNER_NAME",
+        "RUNS_ON_INSTANCE_TYPE",
+        "RUNS_ON_AWS_REGION",
+        "WARPBUILD_RUNNER_VER",
+        "WARPBUILD_RUNNER_ID",
+        "WARP_CACHE_URL",
+        "UBICLOUD_RUNNER_ID",
+        "UBICLOUD_PROJECT",
+        "DEPOT_RUNNER_ID",
+        "DEPOT_BUILD_ID",
+        "TENKI_RUNNER_ID",
+        "BUILDJET_RUNNER_ID",
+        "CIRRUS_RUNNER_ID",
+    ];
     let fill = |slot: &mut Option<String>, key: &str| {
         if slot.is_none() {
             if let Ok(val) = std::env::var(key) {
@@ -1011,6 +1035,13 @@ fn overlay_gha_env(ctx: &mut RunContextInput) {
     fill(&mut ctx.runner_arch, "RUNNER_ARCH");
     fill(&mut ctx.runner_image_os, "ImageOS");
     fill(&mut ctx.runner_image_version, "ImageVersion");
+    fill(&mut ctx.runner_environment, "RUNNER_ENVIRONMENT");
+
+    for key in PROVIDER_ENV_KEYS {
+        if std::env::var_os(key).is_some() && !ctx.provider_env_hints.iter().any(|h| h == key) {
+            ctx.provider_env_hints.push((*key).to_string());
+        }
+    }
 }
 
 fn write_text_atomic(path: &Path, text: &str) -> Result<(), Box<dyn std::error::Error>> {

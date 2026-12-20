@@ -650,14 +650,54 @@ pub fn classify_cpu_sku(cpu_model: &str, kernel_release: &str) -> SkuClassificat
         (Some("xeon-6975p-c"), Some("fast"))
     } else if low.contains("8573c") {
         (Some("xeon-8573c"), Some("fast"))
+    } else if low.contains("8488c") {
+        (Some("xeon-8488c"), Some("fast"))
+    } else if low.contains("8375c") {
+        (Some("xeon-8375c"), Some("baseline"))
+    } else if low.contains("8259cl") {
+        (Some("xeon-8259cl"), Some("baseline"))
     } else if low.contains("epyc 9v74") {
         (Some("epyc-9v74"), Some("fast"))
+    } else if low.contains("epyc 9654") {
+        (Some("epyc-9654"), Some("fast"))
+    } else if low.contains("epyc 9554") {
+        (Some("epyc-9554"), Some("fast"))
+    } else if low.contains("epyc 9454") {
+        (Some("epyc-9454"), Some("fast"))
+    } else if low.contains("epyc 9354") {
+        (Some("epyc-9354"), Some("fast"))
+    } else if low.contains("epyc 9r14") {
+        (Some("epyc-9r14"), Some("fast"))
     } else if low.contains("epyc 7763") {
         (Some("epyc-7763"), Some("baseline"))
+    } else if low.contains("epyc 7r13") {
+        (Some("epyc-7r13"), Some("baseline"))
+    } else if low.contains("epyc 7543") {
+        (Some("epyc-7543"), Some("baseline"))
+    } else if low.contains("epyc 7443") {
+        (Some("epyc-7443"), Some("baseline"))
+    } else if low.contains("epyc 7b13") {
+        (Some("epyc-7b13"), Some("baseline"))
+    } else if low.contains("ryzen 9 9950x")
+        || low.contains("epyc 4564p")
+        || low.contains("epyc 4584px")
+    {
+        (Some("ryzen-9-9950x"), Some("fast-baremetal"))
+    } else if low.contains("ryzen 9 7950x")
+        || low.contains("ryzen 9 7900")
+        || low.contains("ryzen 7 7700")
+    {
+        (Some("ryzen-9-7950x"), Some("fast-baremetal"))
     } else if low.contains("8370c") {
         (Some("xeon-8370c"), Some("baseline"))
     } else if low.contains("neoverse-n2") || low.contains("cobalt 100") {
         (Some("cobalt-100"), Some("arm64"))
+    } else if low.contains("neoverse-v2") {
+        (Some("graviton-4"), Some("arm64-fast"))
+    } else if low.contains("neoverse-v1") {
+        (Some("graviton-3"), Some("arm64-fast"))
+    } else if low.contains("neoverse-n1") {
+        (Some("graviton-2"), Some("arm64"))
     } else {
         (None, None)
     };
@@ -993,6 +1033,24 @@ cpu cores\t: 2
         assert_eq!(xsku.sku_key.as_deref(), Some("xeon-8573c"));
         assert_eq!(xsku.sku_tier.as_deref(), Some("fast"));
         assert_eq!(xsku.kernel_advisories, Vec::<String>::new());
+
+        let ryzen = classify_cpu_sku("AMD Ryzen 9 7950X 16-Core Processor", "6.8.0");
+        assert_eq!(ryzen.sku_key.as_deref(), Some("ryzen-9-7950x"));
+        assert_eq!(ryzen.sku_tier.as_deref(), Some("fast-baremetal"));
+
+        let genoa = classify_cpu_sku("AMD EPYC 9454 48-Core Processor", "6.8.0");
+        assert_eq!(genoa.sku_key.as_deref(), Some("epyc-9454"));
+        assert_eq!(genoa.sku_tier.as_deref(), Some("fast"));
+
+        let grav4 = classify_cpu_sku("ARM Neoverse-V2", "6.8.0");
+        assert_eq!(grav4.sku_key.as_deref(), Some("graviton-4"));
+        assert_eq!(grav4.sku_tier.as_deref(), Some("arm64-fast"));
+
+        let grav3 = classify_cpu_sku("ARM Neoverse-V1", "6.8.0");
+        assert_eq!(grav3.sku_key.as_deref(), Some("graviton-3"));
+
+        let grav2 = classify_cpu_sku("ARM Neoverse-N1", "6.8.0");
+        assert_eq!(grav2.sku_key.as_deref(), Some("graviton-2"));
     }
 
     #[test]

@@ -7,6 +7,7 @@ pub mod diff;
 pub mod forensics;
 pub mod html;
 pub mod markdown;
+pub mod providers;
 pub mod rules;
 pub mod skus;
 pub mod steps;
@@ -26,6 +27,7 @@ pub use diff::{diff_reports, render_diff_markdown, ReportDiff, StepDiff};
 pub use forensics::{reconcile_forensics_with_steps, run_workspace_forensics};
 pub use html::render_html_report;
 pub use markdown::render_markdown_summary;
+pub use providers::{detect_runner_provider, ProviderDetectInput, RunnerProviderDetection};
 pub use rules::evaluate_findings;
 pub use skus::{lookup_sku_info, SkuReference};
 pub use steps::{
@@ -180,6 +182,45 @@ pub fn build_report(input: BuildReportInput) -> XrayReport {
         collector_meta.forensics_ms = wf.scan_duration_ms;
     }
 
+    let runner_labels = if input.context.runner_labels.is_empty() {
+        input
+            .api_steps
+            .as_ref()
+            .map_or_else(Vec::new, |a| a.runner_labels.clone())
+    } else {
+        input.context.runner_labels
+    };
+    let runner_group = input.context.runner_group.or_else(|| {
+        input
+            .api_steps
+            .as_ref()
+            .and_then(|a| a.runner_group.clone())
+    });
+    let detected = if input.context.runner_provider.is_some() {
+        None
+    } else {
+        detect_runner_provider(&ProviderDetectInput {
+            annotations: &input.annotations,
+            runner_labels: &runner_labels,
+            provider_env_hints: &input.context.provider_env_hints,
+            runner_name: input.context.runner_name.as_deref(),
+            runner_environment: input.context.runner_environment.as_deref(),
+            hardware: &input.init.hardware,
+        })
+    };
+    let (runner_provider, runner_provider_confidence, runner_provider_evidence) =
+        if let Some(provider) = input.context.runner_provider {
+            (
+                Some(provider),
+                input.context.runner_provider_confidence,
+                input.context.runner_provider_evidence,
+            )
+        } else if let Some(d) = detected {
+            (Some(d.provider), Some(d.confidence), d.evidence)
+        } else {
+            (None, None, Vec::new())
+        };
+
     let job_name = input
         .context
         .job_name
@@ -204,6 +245,12 @@ pub fn build_report(input: BuildReportInput) -> XrayReport {
             runner_arch: input.context.runner_arch,
             runner_image_os: input.context.runner_image_os,
             runner_image_version: input.context.runner_image_version,
+            runner_environment: input.context.runner_environment,
+            runner_labels,
+            runner_group,
+            runner_provider,
+            runner_provider_confidence,
+            runner_provider_evidence,
             step_name_source,
             pre_started_at_utc: input.init.pre_started_at_utc,
             post_ended_at_utc: input.post_ended_at_utc,

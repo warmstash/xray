@@ -17,11 +17,11 @@ use xray_protocol::{
 };
 use xray_report::{
     align_and_rollup_steps, build_report, classify_bottleneck_badge, classify_step_bucket,
-    compute_amdahl, compute_failure_autopsy, diff_reports, evaluate_findings, lookup_sku_info,
-    parse_annotations_text, parse_markers_text, parse_rfc3339_utc_ms,
-    reconcile_forensics_with_steps, reconcile_spans_and_build_tool_rollups, render_diff_markdown,
-    render_html_report, render_markdown_summary, run_workspace_forensics, AlignStepsInput,
-    BuildReportInput,
+    compute_amdahl, compute_failure_autopsy, detect_runner_provider, diff_reports,
+    evaluate_findings, lookup_sku_info, parse_annotations_text, parse_markers_text,
+    parse_rfc3339_utc_ms, reconcile_forensics_with_steps, reconcile_spans_and_build_tool_rollups,
+    render_diff_markdown, render_html_report, render_markdown_summary, run_workspace_forensics,
+    AlignStepsInput, BuildReportInput, ProviderDetectInput,
 };
 
 fn base_hw(logical_cpus: u32, mem_total_mib: u64) -> HardwareFingerprint {
@@ -589,6 +589,8 @@ fn step_alignment_overlays_api_names_and_falls_back() {
     ];
     let api = ApiStepsInput {
         job_name: Some("CI".to_string()),
+        runner_labels: Vec::new(),
+        runner_group: None,
         steps: vec![
             ApiStepRecord {
                 number: 1,
@@ -836,6 +838,8 @@ fn golden_markdown_snapshot_and_xss_escaping() {
     };
     let api_steps = ApiStepsInput {
         job_name: Some("CI".to_string()),
+        runner_labels: Vec::new(),
+        runner_group: None,
         steps: vec![
             ApiStepRecord {
                 number: 1,
@@ -922,6 +926,8 @@ fn custom_xray_names_markers_storage_deltas_and_tool_rollups() {
     let base_ms = 1_797_681_600_000u64;
     let api = ApiStepsInput {
         job_name: Some("E2E".to_string()),
+        runner_labels: Vec::new(),
+        runner_group: None,
         steps: vec![
             ApiStepRecord {
                 number: 1,
@@ -1357,4 +1363,143 @@ fn diff_reports_and_html_report_are_safe_and_sku_aware() {
     assert!(html.contains("&lt;Title&gt;"));
     assert!(!html.contains("</script><script>alert(1)"));
     assert!(!html.contains("http://") && !html.contains("https://"));
+}
+
+#[test]
+fn runner_provider_detection_and_provider_mismatch_diff() {
+    let hw_aws = {
+        let mut h = base_hw(4, 16_000);
+        h.dmi_sys_vendor = Some("Amazon EC2".to_string());
+        h.dmi_product_name = Some("c7i.xlarge".to_string());
+        h.hypervisor = Some("AWS Nitro".to_string());
+        h
+    };
+    let hw_azure = base_hw(4, 16_000);
+    let empty_ann = BTreeMap::new();
+
+    // All empty -> None (preserves legacy / golden summaries).
+    assert!(detect_runner_provider(&ProviderDetectInput {
+        annotations: &empty_ann,
+        runner_labels: &[],
+        provider_env_hints: &[],
+        runner_name: None,
+        runner_environment: None,
+        hardware: &hw_azure,
+    })
+    .is_none());
+
+    // Priority 1: explicit annotation overrides labels & runner_name.
+    let ann = BTreeMap::from([("runner_provider".to_string(), "Blacksmith".to_string())]);
+    let det_ann = detect_runner_provider(&ProviderDetectInput {
+        annotations: &ann,
+        runner_labels: &["ubuntu-24.04".to_string()],
+        provider_env_hints: &[],
+        runner_name: Some("GitHub Actions 123"),
+        runner_environment: Some("github-hosted"),
+        hardware: &hw_azure,
+    })
+    .unwrap();
+    assert_eq!(det_ann.provider, "blacksmith");
+    assert_eq!(det_ann.confidence, "high");
+
+    // Priority 2: labels for every major third-party provider & standard GHA.
+    let label_cases = [
+        ("blacksmith-4vcpu-ubuntu-2404", "blacksmith"),
+        ("nscloud-ubuntu-2404-4x16", "namespace"),
+        ("runs-on=4cpu-linux-x64", "runs-on"),
+        ("warpbuild-ubuntu-2404-x64", "warpbuild"),
+        ("ubicloud-standard-4", "ubicloud"),
+        ("depot-ubuntu-24.04", "depot"),
+        ("tenki-linux-4c", "tenki"),
+        ("buildjet-4vcpu-ubuntu-2204", "buildjet"),
+        ("cirrus-linux-4c", "cirrus"),
+        ("ubuntu-24.04-arm", "github-hosted"),
+    ];
+    for (label, expected) in label_cases {
+        let det = detect_runner_provider(&ProviderDetectInput {
+            annotations: &empty_ann,
+            runner_labels: &[label.to_string()],
+            provider_env_hints: &[],
+            runner_name: None,
+            runner_environment: Some("self-hosted"),
+            hardware: &hw_azure,
+        })
+        .unwrap();
+        assert_eq!(det.provider, expected, "label={label}");
+    }
+
+    // Priority 3: env-key presence hints.
+    let det_env_hint = detect_runner_provider(&ProviderDetectInput {
+        annotations: &empty_ann,
+        runner_labels: &["self-hosted".to_string()],
+        provider_env_hints: &["WARPBUILD_RUNNER_ID".to_string()],
+        runner_name: Some("custom-vm-1"),
+        runner_environment: Some("self-hosted"),
+        hardware: &hw_azure,
+    })
+    .unwrap();
+    assert_eq!(det_env_hint.provider, "warpbuild");
+    assert_eq!(det_env_hint.evidence, vec!["env_key:WARPBUILD_RUNNER_ID"]);
+
+    // Priority 4: runner_name.
+    let det_name = detect_runner_provider(&ProviderDetectInput {
+        annotations: &empty_ann,
+        runner_labels: &[],
+        provider_env_hints: &[],
+        runner_name: Some("GitHub Actions 100001234"),
+        runner_environment: None,
+        hardware: &hw_azure,
+    })
+    .unwrap();
+    assert_eq!(det_name.provider, "github-hosted");
+
+    // Priority 5: RUNNER_ENVIRONMENT=github-hosted.
+    let det_gh_env = detect_runner_provider(&ProviderDetectInput {
+        annotations: &empty_ann,
+        runner_labels: &[],
+        provider_env_hints: &[],
+        runner_name: None,
+        runner_environment: Some("github-hosted"),
+        hardware: &hw_azure,
+    })
+    .unwrap();
+    assert_eq!(det_gh_env.provider, "github-hosted");
+
+    // Priority 6: self-hosted + cloud DMI hint.
+    let det_aws = detect_runner_provider(&ProviderDetectInput {
+        annotations: &empty_ann,
+        runner_labels: &["self-hosted".to_string(), "ubuntu-24.04".to_string()],
+        provider_env_hints: &[],
+        runner_name: Some("i-0123456789abcdef0"),
+        runner_environment: Some("self-hosted"),
+        hardware: &hw_aws,
+    })
+    .unwrap();
+    assert_eq!(det_aws.provider, "self-hosted-aws");
+    assert_eq!(det_aws.confidence, "medium");
+
+    // Extended SKU lookup.
+    assert!(lookup_sku_info(Some("ryzen-9-7950x")).is_some());
+    assert!(lookup_sku_info(Some("epyc-9454")).is_some());
+    assert!(lookup_sku_info(Some("graviton-4")).is_some());
+
+    // Markdown shows Runner Provider when present, and diff flags mismatch.
+    let mut base = empty_report(4, 16_000);
+    base.run_context.runner_provider = Some("github-hosted".to_string());
+    base.run_context.runner_provider_confidence = Some("high".to_string());
+    base.run_context.runner_group = Some("GitHub Actions".to_string());
+    base.run_context.job_duration_ms = 90_000;
+    let md = render_markdown_summary(&base, None);
+    assert!(md.contains("Runner Provider:** `github-hosted`"));
+    assert!(md.contains("group `GitHub Actions`"));
+
+    let mut head = base.clone();
+    head.run_context.runner_provider = Some("blacksmith".to_string());
+    head.run_context.job_duration_ms = 60_000;
+    let diff = diff_reports(&base, &head);
+    assert!(diff.provider_mismatch);
+    assert_eq!(diff.base_runner_provider.as_deref(), Some("github-hosted"));
+    assert_eq!(diff.head_runner_provider.as_deref(), Some("blacksmith"));
+    let diff_md = render_diff_markdown(&diff);
+    assert!(diff_md.contains("Runner provider mismatch"));
 }

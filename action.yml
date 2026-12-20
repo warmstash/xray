@@ -95,6 +95,8 @@ outputs:
     description: 'Bottleneck badge of the longest classified step (or none).'
   findings-count:
     description: 'Number of deterministic diagnostic findings emitted.'
+  runner-provider:
+    description: 'Detected runner provider (e.g. github-hosted, blacksmith, namespace, runs-on, warpbuild, ubicloud, depot, tenki, self-hosted-aws, or unknown).'
 
 runs:
   using: 'node24'

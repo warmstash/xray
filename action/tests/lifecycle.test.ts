@@ -97,6 +97,7 @@ describe("lifecycle & chaos tests", () => {
       assert.ok(outputs["report-json-path"]);
       assert.ok(outputs["report-md-path"]);
       assert.ok(outputs["report-html-path"]);
+      assert.ok(outputs["runner-provider"]);
       assert.ok(process.env["XRAY_MARKER_FILE"]?.endsWith("markers.jsonl"));
 
       const html = fs.readFileSync(outputs["report-html-path"] ?? "", "utf8");

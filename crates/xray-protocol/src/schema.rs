@@ -156,6 +156,18 @@ pub struct RunContext {
     pub runner_image_os: Option<String>,
     #[serde(default)]
     pub runner_image_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runner_environment: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub runner_labels: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runner_group: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runner_provider: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runner_provider_confidence: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub runner_provider_evidence: Vec<String>,
     pub step_name_source: StepNameSource,
     pub pre_started_at_utc: String,
     #[serde(default)]

@@ -40,6 +40,8 @@ describe("GitHub Jobs API step-name fetcher", () => {
             {
               name: "Active Job",
               runner_name: "runner-1",
+              runner_group_name: "Blacksmith Fleet",
+              labels: ["blacksmith-4vcpu-ubuntu-2404"],
               status: "in_progress",
               started_at: "2026-12-19T12:05:00Z",
               steps: [
@@ -69,6 +71,8 @@ describe("GitHub Jobs API step-name fetcher", () => {
       });
       assert.equal(seenPath, "/repos/warmstash/xray/actions/runs/99/attempts/2/jobs?per_page=100");
       assert.equal(res?.job_name, "Active Job");
+      assert.equal(res?.runner_group, "Blacksmith Fleet");
+      assert.deepEqual(res?.runner_labels, ["blacksmith-4vcpu-ubuntu-2404"]);
       assert.equal(res?.steps.length, 2);
       assert.equal(res?.steps[1]?.name, "Build");
     } finally {

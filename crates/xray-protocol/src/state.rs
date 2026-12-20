@@ -95,6 +95,10 @@ pub struct ApiStepRecord {
 pub struct ApiStepsInput {
     #[serde(default)]
     pub job_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub runner_labels: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runner_group: Option<String>,
     #[serde(default)]
     pub steps: Vec<ApiStepRecord>,
 }
@@ -143,6 +147,20 @@ pub struct RunContextInput {
     pub runner_image_os: Option<String>,
     #[serde(default)]
     pub runner_image_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runner_environment: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub runner_labels: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runner_group: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runner_provider: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runner_provider_confidence: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub runner_provider_evidence: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub provider_env_hints: Vec<String>,
 }
 
 #[cfg(test)]
@@ -238,6 +256,12 @@ mod tests {
                 runner_arch: Some("X64".to_string()),
                 runner_image_os: Some("ubuntu24".to_string()),
                 runner_image_version: Some("20261215.1.0".to_string()),
+                runner_environment: Some("github-hosted".to_string()),
+                runner_labels: vec!["ubuntu-24.04".to_string()],
+                runner_group: Some("GitHub Actions".to_string()),
+                runner_provider: Some("github-hosted".to_string()),
+                runner_provider_confidence: Some("high".to_string()),
+                runner_provider_evidence: vec!["label:ubuntu-24.04".to_string()],
                 step_name_source: StepNameSource::GithubApi,
                 pre_started_at_utc: "2026-12-19T12:00:00.120Z".to_string(),
                 post_ended_at_utc: Some("2026-12-19T12:04:12.840Z".to_string()),
@@ -518,6 +542,14 @@ mod tests {
             report.run_context.step_name_source,
             StepNameSource::RunnerWorker
         );
+        assert!(report.run_context.runner_provider.is_none());
+        assert_eq!(report.run_context.runner_labels, Vec::<String>::new());
+        assert!(report.run_context.runner_environment.is_none());
+        assert!(report.run_context.runner_group.is_none());
+        assert_eq!(
+            report.run_context.runner_provider_evidence,
+            Vec::<String>::new()
+        );
     }
 
     #[test]
@@ -584,6 +616,8 @@ mod tests {
     fn api_steps_and_run_context_input_round_trip() {
         let api_steps = ApiStepsInput {
             job_name: Some("Build (ubuntu-24.04)".to_string()),
+            runner_labels: vec!["blacksmith-4vcpu-ubuntu-2404".to_string()],
+            runner_group: Some("Blacksmith".to_string()),
             steps: vec![ApiStepRecord {
                 number: 2,
                 name: "Checkout".to_string(),
@@ -613,6 +647,13 @@ mod tests {
             runner_arch: Some("X64".to_string()),
             runner_image_os: Some("ubuntu24".to_string()),
             runner_image_version: Some("20261215.1.0".to_string()),
+            runner_environment: Some("github-hosted".to_string()),
+            runner_labels: vec!["ubuntu-24.04".to_string()],
+            runner_group: Some("GitHub Actions".to_string()),
+            runner_provider: Some("github-hosted".to_string()),
+            runner_provider_confidence: Some("high".to_string()),
+            runner_provider_evidence: vec!["env:RUNNER_ENVIRONMENT=github-hosted".to_string()],
+            provider_env_hints: vec!["BLACKSMITH_ENV".to_string()],
         };
         let ctx_json = serde_json::to_string(&ctx).unwrap();
         let ctx_decoded: RunContextInput = serde_json::from_str(&ctx_json).unwrap();

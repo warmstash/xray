@@ -330,6 +330,7 @@ export async function runPost(overrides: LifecycleOverrides = {}): Promise<void>
     core.setOutput("net-tx-mib", String(summary.net_tx_mib));
     core.setOutput("top-bottleneck", summary.top_bottleneck);
     core.setOutput("findings-count", String(summary.findings_count));
+    core.setOutput("runner-provider", summary.runner_provider ?? "unknown");
     core.info(
       `xray: avg ${summary.avg_active_cores} cores, peak ${summary.peak_mem_used_mib} MiB RAM, ${summary.findings_count} finding(s), top=${summary.top_bottleneck}`,
     );
@@ -363,6 +364,7 @@ interface ReportSummaryJson {
   net_tx_mib: number;
   top_bottleneck: string;
   findings_count: number;
+  runner_provider?: string;
 }
 
 async function maybeUploadArtifact(

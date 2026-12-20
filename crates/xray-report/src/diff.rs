@@ -14,6 +14,12 @@ pub struct ReportDiff {
     pub base_sku_key: Option<String>,
     pub head_sku_key: Option<String>,
     pub sku_mismatch: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_runner_provider: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head_runner_provider: Option<String>,
+    #[serde(default)]
+    pub provider_mismatch: bool,
     pub normalization_ratio: Option<f64>,
     pub base_wall_ms: u64,
     pub head_wall_ms: u64,
@@ -75,6 +81,16 @@ pub fn diff_reports(base: &XrayReport, head: &XrayReport) -> ReportDiff {
         _ => base.hardware.cpu_model != head.hardware.cpu_model,
     };
 
+    let base_runner_provider = base.run_context.runner_provider.clone();
+    let head_runner_provider = head.run_context.runner_provider.clone();
+    let provider_mismatch = match (
+        base_runner_provider.as_deref(),
+        head_runner_provider.as_deref(),
+    ) {
+        (Some(b), Some(h)) => b != h,
+        _ => false,
+    };
+
     let normalization_ratio = match (
         base.hardware.cpu_reference_index,
         head.hardware.cpu_reference_index,
@@ -118,6 +134,9 @@ pub fn diff_reports(base: &XrayReport, head: &XrayReport) -> ReportDiff {
         base_sku_key: base.hardware.cpu_sku_key.clone(),
         head_sku_key: head.hardware.cpu_sku_key.clone(),
         sku_mismatch,
+        base_runner_provider,
+        head_runner_provider,
+        provider_mismatch,
         normalization_ratio,
         base_wall_ms: base_wall,
         head_wall_ms: head_wall,
@@ -152,6 +171,15 @@ pub fn render_diff_markdown(diff: &ReportDiff) -> String {
     let mut out = String::with_capacity(2048);
     let _ = writeln!(out, "## warmstash/xray · Run Comparison\n");
 
+    if diff.provider_mismatch {
+        let bp = diff.base_runner_provider.as_deref().unwrap_or("unknown");
+        let hp = diff.head_runner_provider.as_deref().unwrap_or("unknown");
+        let _ = writeln!(
+            out,
+            "> [!WARNING]\n> **Runner provider mismatch** — base ran on `{bp}`, head ran on `{hp}`.\n"
+        );
+    }
+
     if diff.sku_mismatch {
         let b_label = diff.base_sku_key.as_deref().unwrap_or(&diff.base_cpu_model);
         let h_label = diff.head_sku_key.as_deref().unwrap_or(&diff.head_cpu_model);
@@ -181,6 +209,15 @@ pub fn render_diff_markdown(diff: &ReportDiff) -> String {
         fmt_signed_ms(diff.wall_delta_ms),
     );
     if let (Some(nw), Some(nd)) = (diff.normalized_head_wall_ms, diff.normalized_wall_delta_ms) {
+        if diff.provider_mismatch {
+            let bp = diff.base_runner_provider.as_deref().unwrap_or("unknown");
+            let hp = diff.head_runner_provider.as_deref().unwrap_or("unknown");
+            let _ = writeln!(
+            out,
+            "> [!WARNING]\n> **Runner provider mismatch** — base ran on `{bp}`, head ran on `{hp}`.\n"
+        );
+        }
+
         if diff.sku_mismatch {
             let _ = writeln!(
                 out,

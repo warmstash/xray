@@ -200,6 +200,25 @@ fn render_hardware_and_gauges(out: &mut String, report: &XrayReport, kpi: &KpiSu
     if !storage_line.is_empty() {
         let _ = writeln!(out, "- **Storage:** {storage_line}");
     }
+    if let Some(ref provider) = report.run_context.runner_provider {
+        let conf = report
+            .run_context
+            .runner_provider_confidence
+            .as_deref()
+            .map_or(String::new(), |c| {
+                format!(" (`{}` confidence)", escape_code(c))
+            });
+        let group = report
+            .run_context
+            .runner_group
+            .as_deref()
+            .map_or(String::new(), |g| format!(" · group `{}`", escape_code(g)));
+        let _ = writeln!(
+            out,
+            "- **Runner Provider:** `{}`{conf}{group}",
+            escape_code(provider),
+        );
+    }
     let _ = writeln!(
         out,
         "- **Step Source:** `{}` · **Telemetry:** `{}`",

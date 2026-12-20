@@ -98,6 +98,51 @@ export function runFallbackMain(stateDir: string): void {
   );
 }
 
+function inferFallbackProvider(runnerEnv: string | undefined, runnerName: string | undefined): {
+  provider: string;
+  confidence: string;
+  evidence: string[];
+} | null {
+  const env = runnerEnv?.trim().toLowerCase() ?? "";
+  const name = runnerName?.trim() ?? "";
+  const lowName = name.toLowerCase();
+  if (lowName.startsWith("github actions")) {
+    return { provider: "github-hosted", confidence: "high", evidence: [`runner_name:${name}`] };
+  }
+  const known: Array<[string, string]> = [
+    ["blacksmith", "blacksmith"],
+    ["nscloud", "namespace"],
+    ["namespace", "namespace"],
+    ["runs-on", "runs-on"],
+    ["warpbuild", "warpbuild"],
+    ["ubicloud", "ubicloud"],
+    ["depot", "depot"],
+    ["tenki", "tenki"],
+    ["buildjet", "buildjet"],
+    ["cirrus", "cirrus"],
+  ];
+  for (const [needle, id] of known) {
+    if (lowName.includes(needle)) {
+      return { provider: id, confidence: "medium", evidence: [`runner_name:${name}`] };
+    }
+  }
+  if (env === "github-hosted") {
+    return {
+      provider: "github-hosted",
+      confidence: "high",
+      evidence: ["env:RUNNER_ENVIRONMENT=github-hosted"],
+    };
+  }
+  if (env === "self-hosted") {
+    return {
+      provider: "self-hosted",
+      confidence: "medium",
+      evidence: ["env:RUNNER_ENVIRONMENT=self-hosted"],
+    };
+  }
+  return null;
+}
+
 export function runFallbackPost(stateDir: string, config: ActionConfig): string[] {
   const init = readFallbackInit(stateDir);
   if (!init) {
@@ -110,6 +155,9 @@ export function runFallbackPost(stateDir: string, config: ActionConfig): string[
     stateDir,
     config.reportPath,
   );
+  const runnerEnv = process.env["RUNNER_ENVIRONMENT"]?.trim() || null;
+  const runnerName = process.env["RUNNER_NAME"]?.trim() || null;
+  const detected = inferFallbackProvider(runnerEnv ?? undefined, runnerName ?? undefined);
 
   const report = {
     schema_version: "1.0",
@@ -134,6 +182,14 @@ export function runFallbackPost(stateDir: string, config: ActionConfig): string[
       runner_arch: process.env["RUNNER_ARCH"] || init.arch,
       runner_image_os: process.env["ImageOS"] || null,
       runner_image_version: process.env["ImageVersion"] || null,
+      runner_environment: runnerEnv,
+      ...(detected
+        ? {
+            runner_provider: detected.provider,
+            runner_provider_confidence: detected.confidence,
+            runner_provider_evidence: detected.evidence,
+          }
+        : {}),
       step_name_source: "fallback",
       pre_started_at_utc: init.preStartedAtUtc,
       post_ended_at_utc: new Date(endedMs).toISOString(),
@@ -237,5 +293,6 @@ export function runFallbackPost(stateDir: string, config: ActionConfig): string[
   core.setOutput("net-tx-mib", "0");
   core.setOutput("top-bottleneck", "none");
   core.setOutput("findings-count", "0");
+  core.setOutput("runner-provider", detected?.provider ?? "unknown");
   return [reportJsonPath, reportMdPath];
 }

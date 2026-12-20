@@ -410,14 +410,41 @@ fn uname_release_and_arch() -> (String, String) {
 fn infer_hypervisor(vendor: Option<&str>, product: Option<&str>) -> Option<String> {
     let combined =
         format!("{} {}", vendor.unwrap_or(""), product.unwrap_or("")).to_ascii_lowercase();
-    if combined.contains("microsoft") {
+    if combined.contains("firecracker") {
+        Some("Firecracker".to_string())
+    } else if combined.contains("cloud-hypervisor") || combined.contains("ubicloud") {
+        Some("Cloud Hypervisor".to_string())
+    } else if combined.contains("microsoft") {
         Some("Microsoft Hyper-V".to_string())
-    } else if combined.contains("qemu") || combined.contains("kvm") {
-        Some("KVM/QEMU".to_string())
     } else if combined.contains("amazon") || combined.contains("ec2") {
         Some("AWS Nitro".to_string())
     } else if combined.contains("google") {
         Some("Google Compute Engine".to_string())
+    } else if combined.contains("vmware") {
+        Some("VMware".to_string())
+    } else if combined.contains("xen") {
+        Some("Xen".to_string())
+    } else if combined.contains("apple") && combined.contains("virtual") {
+        Some("Apple Virtualization".to_string())
+    } else if combined.contains("qemu")
+        || combined.contains("kvm")
+        || combined.contains("openstack")
+        || combined.contains("hetzner")
+        || combined.contains("digitalocean")
+        || combined.contains("vultr")
+        || combined.contains("oracle")
+    {
+        Some("KVM/QEMU".to_string())
+    } else if combined.contains("dell")
+        || combined.contains("supermicro")
+        || combined.contains("asrock")
+        || combined.contains("asus")
+        || combined.contains("gigabyte")
+        || combined.contains("lenovo")
+        || combined.contains("hpe")
+        || combined.contains("hewlett packard")
+    {
+        Some("Bare Metal".to_string())
     } else {
         None
     }
@@ -434,5 +461,39 @@ fn read_trimmed_opt(path: &str) -> Option<String> {
         None
     } else {
         Some(trimmed.to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::infer_hypervisor;
+
+    #[test]
+    fn infers_extended_hypervisors_and_bare_metal() {
+        assert_eq!(
+            infer_hypervisor(Some("Amazon EC2"), Some("c7i.xlarge")).as_deref(),
+            Some("AWS Nitro")
+        );
+        assert_eq!(
+            infer_hypervisor(Some("AWS"), Some("Firecracker")).as_deref(),
+            Some("Firecracker")
+        );
+        assert_eq!(
+            infer_hypervisor(Some("Ubicloud"), Some("cloud-hypervisor")).as_deref(),
+            Some("Cloud Hypervisor")
+        );
+        assert_eq!(
+            infer_hypervisor(Some("Hetzner"), Some("vServer")).as_deref(),
+            Some("KVM/QEMU")
+        );
+        assert_eq!(
+            infer_hypervisor(Some("Supermicro"), Some("AS-1115CS-TNR")).as_deref(),
+            Some("Bare Metal")
+        );
+        assert_eq!(
+            infer_hypervisor(Some("VMware, Inc."), Some("VMware20,1")).as_deref(),
+            Some("VMware")
+        );
+        assert_eq!(infer_hypervisor(None, None), None);
     }
 }
