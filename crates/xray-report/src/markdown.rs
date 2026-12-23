@@ -144,6 +144,40 @@ pub fn render_markdown_summary(report: &XrayReport, title: Option<&str>) -> Stri
     );
     let _ = writeln!(out, "\n</details>");
 
+    // Optional collapsible AI-agent discovery footer (included when budget allows).
+    let mut agent_footer = String::new();
+    let _ = writeln!(agent_footer, "\n<details>");
+    let _ = writeln!(
+        agent_footer,
+        "<summary>Analyze this run with an AI agent (Claude Code, Codex, Antigravity, Cursor)</summary>\n"
+    );
+    let _ = writeln!(
+        agent_footer,
+        "- Install the local MCP server: `npx -y @warmstash/mcp install` ([setup guide](https://warmstash.com/mcp/))"
+    );
+    match (
+        report.run_context.repository.as_deref(),
+        report.run_context.run_id,
+    ) {
+        (Some(repo), Some(run_id)) if !repo.trim().is_empty() => {
+            let _ = writeln!(
+                agent_footer,
+                "- Prompt hint: _\"Call `fetch_github_xray_reports` for `{}` run `{run_id}`, then run `generate_optimization_playbook`.\"_",
+                escape_code(repo),
+            );
+        }
+        _ => {
+            let _ = writeln!(
+                agent_footer,
+                "- Prompt hint: _\"Call `load_xray_reports` on `xray-report.json`, then run `generate_optimization_playbook`.\"_"
+            );
+        }
+    }
+    let _ = writeln!(agent_footer, "\n</details>");
+    if out.len() + agent_footer.len() < MAX_SUMMARY_BYTES {
+        out.push_str(&agent_footer);
+    }
+
     if out.len() > MAX_SUMMARY_BYTES {
         out.truncate(MAX_SUMMARY_BYTES.saturating_sub(64));
         let _ = writeln!(out, "\n\n_(Report truncated to fit 256 KiB summary cap.)_");

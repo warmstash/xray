@@ -38,6 +38,16 @@ On macOS and Windows matrix runners, `xray` gracefully emits a basic hardware/du
 - `crates/xray-cli`: Zero-dependency CLI binary (`init`, `sample`, `forensics`, `mark`, `annotate`, `diff`, `report`, `<600 KiB .zst`).
 - `.github/workflows/`: `ci.yml`, `live-e2e.yml`, and static musl `release.yml`.
 
+## Analyze Reports with AI Agents (`@warmstash/mcp`)
+
+Analyze uploaded `xray-report.json` / `.zip` artifacts in Antigravity, Claude Code, OpenAI Codex, Cursor, VS Code, Gemini CLI, Windsurf, or Claude Desktop using the local MCP server:
+
+```bash
+npx -y @warmstash/mcp install
+```
+
+See [warmstash.com/mcp](https://warmstash.com/mcp/) for per-agent setup instructions and companion skills.
+
 ## Verification
 
 ```bash

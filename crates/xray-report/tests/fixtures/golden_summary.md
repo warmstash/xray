@@ -166,3 +166,11 @@ NET   ▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁�
 - Single-job local report only; live cross-org fleet landing shares and SKU-normalized trends require the deferred cloud tier.
 
 </details>
+
+<details>
+<summary>Analyze this run with an AI agent (Claude Code, Codex, Antigravity, Cursor)</summary>
+
+- Install the local MCP server: `npx -y @warmstash/mcp install` ([setup guide](https://warmstash.com/mcp/))
+- Prompt hint: _"Call `load_xray_reports` on `xray-report.json`, then run `generate_optimization_playbook`."_
+
+</details>
