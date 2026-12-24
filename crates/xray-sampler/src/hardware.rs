@@ -155,6 +155,20 @@ pub fn capture_init_state(
     })
 }
 
+/// Returns `true` when `name` is a whole block device (excluding loop/ram/sr/zram) present under `/sys/block`.
+#[must_use]
+pub fn is_allowed_whole_block_dev(name: &str) -> bool {
+    if name.is_empty()
+        || name.starts_with("loop")
+        || name.starts_with("ram")
+        || name.starts_with("sr")
+        || name.starts_with("zram")
+    {
+        return false;
+    }
+    Path::new("/sys/block").join(name).exists()
+}
+
 /// Returns whole block device names under `/sys/block/`, excluding virtual loop/ram/sr/zram devices.
 #[must_use]
 pub fn read_allowed_whole_block_devs() -> HashSet<String> {
@@ -164,16 +178,40 @@ pub fn read_allowed_whole_block_devs() -> HashSet<String> {
     };
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
-        if name.starts_with("loop")
-            || name.starts_with("ram")
-            || name.starts_with("sr")
-            || name.starts_with("zram")
-        {
-            continue;
+        if is_allowed_whole_block_dev(&name) {
+            devs.insert(name);
         }
-        devs.insert(name);
     }
     devs
+}
+
+/// Returns `dm-*` devices whose `/sys/block/<dm>/slaves` directory contains any tracked whole block device.
+/// Excluding these from aggregate throughput totals avoids double-counting I/O already reported by slaves.
+#[must_use]
+pub fn read_stacked_dm_devs<S: std::hash::BuildHasher>(
+    allowed: &HashSet<String, S>,
+) -> HashSet<String> {
+    let mut stacked = HashSet::new();
+    for name in allowed {
+        if !name.starts_with("dm-") {
+            continue;
+        }
+        let slaves_dir = Path::new("/sys/block").join(name).join("slaves");
+        let Ok(entries) = fs::read_dir(slaves_dir) else {
+            continue;
+        };
+        let has_tracked_slave = entries.flatten().any(|e| {
+            let slave = e.file_name().to_string_lossy().into_owned();
+            allowed.contains(&slave)
+                || allowed
+                    .iter()
+                    .any(|cand| cand.len() < slave.len() && slave.starts_with(cand.as_str()))
+        });
+        if has_tracked_slave {
+            stacked.insert(name.clone());
+        }
+    }
+    stacked
 }
 
 /// Returns `(dev_id, total_mib, avail_mib)` for `path` using `stat` and `statvfs`.

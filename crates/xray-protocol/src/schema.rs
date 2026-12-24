@@ -32,6 +32,7 @@ pub enum DiskTransport {
     Nvme,
     Virtio,
     ScsiOrVirtual,
+    Ublk,
     Tmpfs,
     #[default]
     Unknown,

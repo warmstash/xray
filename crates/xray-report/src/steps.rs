@@ -967,6 +967,8 @@ fn resolve_dev_transport(device: &str, mounts: &[MountInfo]) -> DiskTransport {
     }
     if device.starts_with("nvme") {
         DiskTransport::Nvme
+    } else if device.starts_with("ublk") {
+        DiskTransport::Ublk
     } else if device.starts_with("vd") {
         DiskTransport::Virtio
     } else if device.starts_with("sd") || device.starts_with("xvd") {

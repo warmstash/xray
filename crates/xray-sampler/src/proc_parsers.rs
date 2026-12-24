@@ -325,6 +325,27 @@ pub fn compute_disk_delta<S1: std::hash::BuildHasher, S2: std::hash::BuildHasher
     curr: &HashMap<String, DiskDevStat, S2>,
     interval_ms: u64,
 ) -> DiskDelta {
+    let empty_stacked: HashSet<String> = HashSet::new();
+    let empty_new: HashSet<String> = HashSet::new();
+    compute_disk_delta_with_stacked(prev, curr, interval_ms, &empty_stacked, &empty_new)
+}
+
+/// Computes aggregated disk throughput, IOPS, and max per-device utilization while keeping
+/// `stacked_devs` (e.g. `dm-*` over NVMe slaves) out of aggregate totals and treating
+/// `newly_attached` devices (e.g. dynamic `ublkb*`) as starting from zero counters.
+#[must_use]
+pub fn compute_disk_delta_with_stacked<
+    S1: std::hash::BuildHasher,
+    S2: std::hash::BuildHasher,
+    S3: std::hash::BuildHasher,
+    S4: std::hash::BuildHasher,
+>(
+    prev: &HashMap<String, DiskDevStat, S1>,
+    curr: &HashMap<String, DiskDevStat, S2>,
+    interval_ms: u64,
+    stacked_devs: &HashSet<String, S3>,
+    newly_attached: &HashSet<String, S4>,
+) -> DiskDelta {
     if interval_ms == 0 {
         return DiskDelta::default();
     }
@@ -335,9 +356,14 @@ pub fn compute_disk_delta<S1: std::hash::BuildHasher, S2: std::hash::BuildHasher
     let mut writes = 0u64;
     let mut max_util_pct = 0.0f64;
     let mut devices = Vec::new();
+    let zero_stat = DiskDevStat::default();
 
     for (dev, c) in curr {
-        let Some(p) = prev.get(dev) else {
+        let p = if let Some(prev_stat) = prev.get(dev) {
+            prev_stat
+        } else if newly_attached.contains(dev) {
+            &zero_stat
+        } else {
             continue;
         };
         let d_reads = c.reads_completed.saturating_sub(p.reads_completed);
@@ -345,13 +371,15 @@ pub fn compute_disk_delta<S1: std::hash::BuildHasher, S2: std::hash::BuildHasher
         let d_read_sectors = c.sectors_read.saturating_sub(p.sectors_read);
         let d_write_sectors = c.sectors_written.saturating_sub(p.sectors_written);
         let dio_ms = c.io_ms.saturating_sub(p.io_ms);
-        reads = reads.saturating_add(d_reads);
-        writes = writes.saturating_add(d_writes);
-        read_sectors = read_sectors.saturating_add(d_read_sectors);
-        write_sectors = write_sectors.saturating_add(d_write_sectors);
-        let util = ((dio_ms as f64 / interval_ms as f64) * 100.0).clamp(0.0, 100.0);
-        if util > max_util_pct {
-            max_util_pct = util;
+        if !stacked_devs.contains(dev) {
+            reads = reads.saturating_add(d_reads);
+            writes = writes.saturating_add(d_writes);
+            read_sectors = read_sectors.saturating_add(d_read_sectors);
+            write_sectors = write_sectors.saturating_add(d_write_sectors);
+            let util = ((dio_ms as f64 / interval_ms as f64) * 100.0).clamp(0.0, 100.0);
+            if util > max_util_pct {
+                max_util_pct = util;
+            }
         }
         let d_read_kib = d_read_sectors / 2;
         let d_write_kib = d_write_sectors / 2;
@@ -781,6 +809,7 @@ pub fn classify_disk_transport(
     }
     match parent_block_dev {
         Some(d) if d.starts_with("nvme") => DiskTransport::Nvme,
+        Some(d) if d.starts_with("ublk") => DiskTransport::Ublk,
         Some(d) if d.starts_with("vd") => DiskTransport::Virtio,
         Some(d) if d.starts_with("sd") || d.starts_with("hd") || d.starts_with("xvd") => {
             DiskTransport::ScsiOrVirtual
@@ -932,6 +961,79 @@ Cached:          512000 kB
         assert_eq!(delta.devices[0].read_ops, 10);
         assert_eq!(delta.devices[0].write_ops, 20);
         assert_eq!(delta.devices[0].io_ms, 350);
+    }
+
+    #[test]
+    fn diskstats_dedupes_stacked_dm_and_captures_newly_attached_ublk() {
+        let prev = HashMap::from([
+            (
+                "nvme1n1".to_string(),
+                DiskDevStat {
+                    reads_completed: 10,
+                    sectors_read: 200,
+                    writes_completed: 20,
+                    sectors_written: 400,
+                    io_ms: 100,
+                },
+            ),
+            (
+                "dm-0".to_string(),
+                DiskDevStat {
+                    reads_completed: 10,
+                    sectors_read: 200,
+                    writes_completed: 20,
+                    sectors_written: 400,
+                    io_ms: 100,
+                },
+            ),
+        ]);
+        let curr = HashMap::from([
+            (
+                "nvme1n1".to_string(),
+                DiskDevStat {
+                    reads_completed: 15,
+                    sectors_read: 600,
+                    writes_completed: 25,
+                    sectors_written: 1000,
+                    io_ms: 220,
+                },
+            ),
+            (
+                "dm-0".to_string(),
+                DiskDevStat {
+                    reads_completed: 15,
+                    sectors_read: 600,
+                    writes_completed: 25,
+                    sectors_written: 1000,
+                    io_ms: 220,
+                },
+            ),
+            (
+                "ublkb0".to_string(),
+                DiskDevStat {
+                    reads_completed: 7,
+                    sectors_read: 200,
+                    writes_completed: 0,
+                    sectors_written: 0,
+                    io_ms: 30,
+                },
+            ),
+        ]);
+        let stacked: HashSet<String> = ["dm-0"].into_iter().map(str::to_string).collect();
+        let newly_attached: HashSet<String> = ["ublkb0"].into_iter().map(str::to_string).collect();
+        let delta = compute_disk_delta_with_stacked(&prev, &curr, 1000, &stacked, &newly_attached);
+        // Aggregate counts nvme1n1 (400 read / 600 write sectors) + ublkb0 (200 read sectors), NOT dm-0.
+        assert_eq!(delta.read_kib_s, 300);
+        assert_eq!(delta.write_kib_s, 300);
+        assert_eq!(delta.read_iops, 12);
+        assert_eq!(delta.write_iops, 5);
+        // All 3 active devices still appear in per-device summary.
+        let names: Vec<&str> = delta.devices.iter().map(|d| d.dev.as_str()).collect();
+        assert_eq!(names, vec!["dm-0", "nvme1n1", "ublkb0"]);
+        assert_eq!(
+            classify_disk_transport(Some("ublkb0"), None),
+            DiskTransport::Ublk
+        );
     }
 
     #[test]

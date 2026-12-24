@@ -1510,6 +1510,7 @@ const fn transport_label(t: DiskTransport) -> &'static str {
         DiskTransport::Nvme => "nvme",
         DiskTransport::Virtio => "virtio",
         DiskTransport::ScsiOrVirtual => "scsi_or_virtual",
+        DiskTransport::Ublk => "ublk",
         DiskTransport::Tmpfs => "tmpfs",
         DiskTransport::Unknown => "unknown",
     }

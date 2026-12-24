@@ -13,12 +13,13 @@ use xray_protocol::{
 };
 
 use crate::hardware::{
-    read_allowed_whole_block_devs, stat_mount_space, utc_now_ms, write_json_atomic,
+    is_allowed_whole_block_dev, read_allowed_whole_block_devs, read_stacked_dm_devs,
+    stat_mount_space, utc_now_ms, write_json_atomic,
 };
 use crate::proc_parsers::{
-    compute_cpu_delta, compute_disk_delta, compute_net_delta, compute_psi_pct, parse_diskstats,
-    parse_net_dev, parse_proc_meminfo, parse_proc_stat, parse_psi, CpuStatSnapshot, DiskDevStat,
-    NetDevStat, PsiSample,
+    compute_cpu_delta, compute_disk_delta_with_stacked, compute_net_delta, compute_psi_pct,
+    parse_diskstats, parse_net_dev, parse_proc_meminfo, parse_proc_stat, parse_psi,
+    CpuStatSnapshot, DiskDevStat, NetDevStat, PsiSample,
 };
 use crate::process_tree::ProcessTreeTracker;
 use crate::SamplerError;
@@ -103,7 +104,9 @@ pub fn run_sampler_daemon(config: &DaemonConfig) -> Result<SamplerRunOutput, Sam
     );
     let max_duration = config.max_duration_ms.map(Duration::from_millis);
 
-    let whole_devs = read_allowed_whole_block_devs();
+    let mut whole_devs = read_allowed_whole_block_devs();
+    let mut stacked_devs = read_stacked_dm_devs(&whole_devs);
+    let mut seen_disk_names = read_diskstats_device_names();
     let root_dev_id = config
         .init_state
         .storage
@@ -198,8 +201,15 @@ pub fn run_sampler_daemon(config: &DaemonConfig) -> Result<SamplerRunOutput, Sam
         }
 
         if now >= next_sample_at {
-            let (sample, new_base) =
-                take_sample(&baseline, &whole_devs, start_instant, now, &mut mounts);
+            let (sample, new_base) = take_sample(
+                &baseline,
+                &mut whole_devs,
+                &mut stacked_devs,
+                &mut seen_disk_names,
+                start_instant,
+                now,
+                &mut mounts,
+            );
             baseline = new_base;
             if write_sample_line(&mut writer, &sample).is_ok() {
                 samples_collected = samples_collected.saturating_add(1);
@@ -226,7 +236,9 @@ pub fn run_sampler_daemon(config: &DaemonConfig) -> Result<SamplerRunOutput, Sam
     if end_instant.duration_since(baseline.taken_at) >= Duration::from_millis(200) {
         let (sample, _new_base) = take_sample(
             &baseline,
-            &whole_devs,
+            &mut whole_devs,
+            &mut stacked_devs,
+            &mut seen_disk_names,
             start_instant,
             end_instant,
             &mut mounts,
@@ -336,14 +348,72 @@ fn capture_baseline(
     }
 }
 
+fn read_diskstats_device_names() -> std::collections::HashSet<String> {
+    let mut names = std::collections::HashSet::new();
+    if let Ok(text) = fs::read_to_string("/proc/diskstats") {
+        for line in text.lines() {
+            if let Some(name) = line.split_whitespace().nth(2) {
+                names.insert(name.to_string());
+            }
+        }
+    }
+    names
+}
+
+fn discover_new_block_devs(
+    text: &str,
+    whole_devs: &mut std::collections::HashSet<String>,
+    stacked_devs: &mut std::collections::HashSet<String>,
+    seen_disk_names: &mut std::collections::HashSet<String>,
+) -> std::collections::HashSet<String> {
+    let mut newly_attached = std::collections::HashSet::new();
+    let mut added_any = false;
+    for line in text.lines() {
+        let Some(name) = line.split_whitespace().nth(2) else {
+            continue;
+        };
+        if seen_disk_names.contains(name) {
+            continue;
+        }
+        seen_disk_names.insert(name.to_string());
+        if is_allowed_whole_block_dev(name) && whole_devs.insert(name.to_string()) {
+            newly_attached.insert(name.to_string());
+            added_any = true;
+        }
+    }
+    if added_any {
+        *stacked_devs = read_stacked_dm_devs(whole_devs);
+    }
+    newly_attached
+}
+
 fn take_sample(
     prev: &SystemBaseline,
-    whole_devs: &std::collections::HashSet<String>,
+    whole_devs: &mut std::collections::HashSet<String>,
+    stacked_devs: &mut std::collections::HashSet<String>,
+    seen_disk_names: &mut std::collections::HashSet<String>,
     start_instant: Instant,
     now: Instant,
     mounts: &mut MountTracker,
 ) -> (Sample1Hz, SystemBaseline) {
-    let curr = capture_baseline(whole_devs, now);
+    let diskstats_text = fs::read_to_string("/proc/diskstats").unwrap_or_default();
+    let newly_attached =
+        discover_new_block_devs(&diskstats_text, whole_devs, stacked_devs, seen_disk_names);
+    let curr = SystemBaseline {
+        taken_at: now,
+        cpu: fs::read_to_string("/proc/stat").map_or_default(|t| parse_proc_stat(&t)),
+        psi_cpu: fs::read_to_string("/proc/pressure/cpu")
+            .ok()
+            .and_then(|t| parse_psi(&t)),
+        psi_mem: fs::read_to_string("/proc/pressure/memory")
+            .ok()
+            .and_then(|t| parse_psi(&t)),
+        psi_io: fs::read_to_string("/proc/pressure/io")
+            .ok()
+            .and_then(|t| parse_psi(&t)),
+        disk: parse_diskstats(&diskstats_text, whole_devs),
+        net: fs::read_to_string("/proc/net/dev").map_or_default(|t| parse_net_dev(&t)),
+    };
     let interval_ms = now.duration_since(prev.taken_at).as_millis() as u64;
     let t_ms = now.duration_since(start_instant).as_millis() as u64;
 
@@ -389,7 +459,13 @@ fn take_sample(
         _ => None,
     };
 
-    let disk_delta = compute_disk_delta(&prev.disk, &curr.disk, interval_ms);
+    let disk_delta = compute_disk_delta_with_stacked(
+        &prev.disk,
+        &curr.disk,
+        interval_ms,
+        stacked_devs,
+        &newly_attached,
+    );
     let net_delta = compute_net_delta(&prev.net, &curr.net, interval_ms);
 
     let root_avail_mib = stat_mount_space(Path::new("/")).map_or(0, |(_, _, avail)| avail);
