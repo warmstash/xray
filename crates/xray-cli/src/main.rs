@@ -25,6 +25,17 @@ use xray_sampler::{
     capture_init_state, load_init_state, run_sampler_daemon, write_json_atomic, DaemonConfig,
 };
 
+const XRAY_VERSION: &str = match option_env!("XRAY_VERSION") {
+    Some(v) => {
+        if v.is_empty() {
+            env!("CARGO_PKG_VERSION")
+        } else {
+            v
+        }
+    }
+    None => env!("CARGO_PKG_VERSION"),
+};
+
 const TOP_USAGE: &str = "\
 warmstash/xray job-local runner flight recorder
 
@@ -187,7 +198,7 @@ fn main() -> ExitCode {
             return ExitCode::SUCCESS;
         }
         CliAction::Version => {
-            println!("xray {}", env!("CARGO_PKG_VERSION"));
+            println!("xray {XRAY_VERSION}");
             return ExitCode::SUCCESS;
         }
         CliAction::Init {
@@ -590,7 +601,7 @@ fn run_init(
     workspace: Option<&Path>,
     telemetry_level: TelemetryLevel,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let init = capture_init_state(workspace, telemetry_level, env!("CARGO_PKG_VERSION"))?;
+    let init = capture_init_state(workspace, telemetry_level, XRAY_VERSION)?;
     let init_path = state_dir.join("init.json");
     write_json_atomic(&init_path, &init)?;
 
@@ -632,7 +643,7 @@ fn run_sample(
         load_init_state(&init_path)?
     } else {
         let fallback_level = telemetry_level_override.unwrap_or(TelemetryLevel::Standard);
-        let init = capture_init_state(None, fallback_level, env!("CARGO_PKG_VERSION"))?;
+        let init = capture_init_state(None, fallback_level, XRAY_VERSION)?;
         write_json_atomic(&init_path, &init)?;
         init
     };

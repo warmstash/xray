@@ -2,19 +2,274 @@ name: Release xray
 
 on:
   push:
+    branches:
+      - main
+    paths:
+      - 'crates/**'
+      - 'action/**'
+      - 'dist/**'
+      - 'action.yml'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
     tags:
       - 'v[0-9]+.[0-9]+.[0-9]+*'
   workflow_dispatch:
+    inputs:
+      tag:
+        description: Optional semver tag override (e.g. v1.0.0); leave empty to auto-compute from commits since last tag
+        required: false
+        default: ''
+        type: string
+      update_major_tag:
+        description: Force-update moving major tags (v1 and v0 for v0.x, vN for vN.x); skipped for prereleases
+        required: false
+        default: true
+        type: boolean
 
 permissions: {}
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+  group: release-xray
+  cancel-in-progress: false
 
 jobs:
+  plan:
+    name: Compute Release Version & Tags
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    timeout-minutes: 10
+    outputs:
+      should_release: ${{ steps.plan.outputs.should_release }}
+      tag: ${{ steps.plan.outputs.tag }}
+      version: ${{ steps.plan.outputs.version }}
+      major_tag: ${{ steps.plan.outputs.major_tag }}
+      extra_major_tag: ${{ steps.plan.outputs.extra_major_tag }}
+      is_prerelease: ${{ steps.plan.outputs.is_prerelease }}
+      create_tag: ${{ steps.plan.outputs.create_tag }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Resolve release plan
+        id: plan
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_UPDATE_MAJOR_TAG: ${{ inputs.update_major_tag }}
+        run: |
+          set -euo pipefail
+          emit_skip() {
+            local reason="$1"
+            echo "Skipping release: ${reason}"
+            {
+              echo "should_release=false"
+              echo "tag="
+              echo "version="
+              echo "major_tag="
+              echo "extra_major_tag="
+              echo "is_prerelease=false"
+              echo "create_tag=false"
+            } >> "$GITHUB_OUTPUT"
+            {
+              echo "### Release skipped"
+              echo ""
+              echo "- **Reason:** ${reason}"
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          }
+
+          SEMVER_RE='^v([0-9]+)\.([0-9]+)\.([0-9]+)(-[0-9A-Za-z.-]+)?$'
+          CREATE_TAG="false"
+          TAG=""
+
+          if [[ "$EVENT_NAME" == "push" && "$REF_TYPE" == "tag" ]]; then
+            TAG="$REF_NAME"
+            if [[ ! "$TAG" =~ $SEMVER_RE ]]; then
+              echo "::error::Invalid release tag '${TAG}'. Expected vMAJOR.MINOR.PATCH (with optional -prerelease suffix)."
+              exit 1
+            fi
+            CREATE_TAG="false"
+          elif [[ "$EVENT_NAME" == "workflow_dispatch" && -n "$INPUT_TAG" ]]; then
+            TAG="$INPUT_TAG"
+            if [[ ! "$TAG" =~ $SEMVER_RE ]]; then
+              echo "::error::Invalid input tag '${TAG}'. Expected vMAJOR.MINOR.PATCH (with optional -prerelease suffix)."
+              exit 1
+            fi
+            HEAD_SHA="$(git rev-parse HEAD)"
+            if git rev-parse -q --verify "refs/tags/${TAG}" >/dev/null; then
+              EXISTING_SHA="$(git rev-list -n 1 "refs/tags/${TAG}")"
+              if [[ "$EXISTING_SHA" != "$HEAD_SHA" ]]; then
+                echo "::error::Tag ${TAG} already exists at ${EXISTING_SHA}, which differs from HEAD (${HEAD_SHA})."
+                exit 1
+              fi
+              CREATE_TAG="false"
+            else
+              CREATE_TAG="true"
+            fi
+          else
+            if [[ "$EVENT_NAME" == "push" ]]; then
+              HEAD_MSG="$(git log -1 --format='%B' HEAD)"
+              if grep -qiE '\[(skip release|release skip)\]' <<< "$HEAD_MSG"; then
+                emit_skip "commit message contains [skip release]"
+              fi
+            fi
+
+            EXISTING_HEAD_TAG="$(git tag --points-at HEAD --list 'v[0-9]*.[0-9]*.[0-9]*' | grep -E "$SEMVER_RE" | head -n 1 || true)"
+            if [[ -n "$EXISTING_HEAD_TAG" ]]; then
+              emit_skip "HEAD already tagged as ${EXISTING_HEAD_TAG}"
+            fi
+
+            LAST_TAG="$(git tag --list 'v[0-9]*.[0-9]*.[0-9]*' --sort=-v:refname | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | head -n 1 || true)"
+            if [[ -z "$LAST_TAG" ]]; then
+              NEXT="0.1.0"
+            else
+              COMMIT_COUNT="$(git rev-list --count "${LAST_TAG}..HEAD")"
+              if [[ "$COMMIT_COUNT" -eq 0 ]]; then
+                emit_skip "no new commits since ${LAST_TAG}"
+              fi
+              if [[ ! "$LAST_TAG" =~ ^v([0-9]+)\.([0-9]+)\.([0-9]+)$ ]]; then
+                echo "::error::Failed to parse latest stable tag '${LAST_TAG}'."
+                exit 1
+              fi
+              LAST_MAJOR="${BASH_REMATCH[1]}"
+              LAST_MINOR="${BASH_REMATCH[2]}"
+              LAST_PATCH="${BASH_REMATCH[3]}"
+
+              LOG_BODY="$(git log "${LAST_TAG}..HEAD" --format='%s%n%b')"
+              LOG_SUBJECTS="$(git log "${LAST_TAG}..HEAD" --format='%s')"
+              if grep -qE '^[a-zA-Z0-9_-]+(\([^)]*\))?!:|^BREAKING[ -]CHANGE:' <<< "$LOG_BODY"; then
+                if [[ "$LAST_MAJOR" -ge 1 ]]; then
+                  NEXT="$((LAST_MAJOR + 1)).0.0"
+                else
+                  NEXT="0.$((LAST_MINOR + 1)).0"
+                fi
+              elif grep -qE '^feat(\([^)]*\))?:' <<< "$LOG_SUBJECTS"; then
+                NEXT="${LAST_MAJOR}.$((LAST_MINOR + 1)).0"
+              else
+                NEXT="${LAST_MAJOR}.${LAST_MINOR}.$((LAST_PATCH + 1))"
+              fi
+            fi
+
+            TAG="v${NEXT}"
+            if git rev-parse -q --verify "refs/tags/${TAG}" >/dev/null; then
+              echo "::error::Computed tag ${TAG} already exists."
+              exit 1
+            fi
+            CREATE_TAG="true"
+          fi
+
+          if [[ ! "$TAG" =~ $SEMVER_RE ]]; then
+            echo "::error::Resolved tag '${TAG}' does not match semver format."
+            exit 1
+          fi
+          MAJOR="${BASH_REMATCH[1]}"
+          PRERELEASE_SUFFIX="${BASH_REMATCH[4]:-}"
+          if [[ -n "$PRERELEASE_SUFFIX" ]]; then
+            IS_PRERELEASE="true"
+          else
+            IS_PRERELEASE="false"
+          fi
+
+          UPDATE_MAJOR="${INPUT_UPDATE_MAJOR_TAG:-true}"
+          if [[ "$EVENT_NAME" != "workflow_dispatch" ]]; then
+            UPDATE_MAJOR="true"
+          fi
+
+          MAJOR_TAG=""
+          EXTRA_MAJOR_TAG=""
+          if [[ "$IS_PRERELEASE" != "true" && "$UPDATE_MAJOR" == "true" ]]; then
+            if [[ "$MAJOR" == "0" ]]; then
+              MAJOR_TAG="v1"
+              EXTRA_MAJOR_TAG="v0"
+            else
+              MAJOR_TAG="v${MAJOR}"
+            fi
+          fi
+
+          VERSION="${TAG#v}"
+          {
+            echo "should_release=true"
+            echo "tag=${TAG}"
+            echo "version=${VERSION}"
+            echo "major_tag=${MAJOR_TAG}"
+            echo "extra_major_tag=${EXTRA_MAJOR_TAG}"
+            echo "is_prerelease=${IS_PRERELEASE}"
+            echo "create_tag=${CREATE_TAG}"
+          } >> "$GITHUB_OUTPUT"
+
+          {
+            echo "### Planned \`warmstash/xray\` release"
+            echo ""
+            echo "- **Tag:** \`${TAG}\` (create: \`${CREATE_TAG}\`)"
+            echo "- **Version:** \`${VERSION}\`"
+            echo "- **Moving tag:** \`${MAJOR_TAG:-skipped}\`"
+            if [[ -n "$EXTRA_MAJOR_TAG" ]]; then
+              echo "- **Additional moving tag:** \`${EXTRA_MAJOR_TAG}\`"
+            fi
+            echo "- **Prerelease:** \`${IS_PRERELEASE}\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  verify:
+    name: Verify Rust, Action & Workflow Gates
+    needs: plan
+    if: needs.plan.outputs.should_release == 'true'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: stable
+          components: rustfmt,clippy
+
+      - name: Setup Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+          package-manager-cache: false
+
+      - name: Install CI tools
+        uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2
+        with:
+          tool: just,cargo-deny,zizmor
+
+      - name: Install actionlint
+        run: |
+          set -euo pipefail
+          ver=1.7.12
+          sha256="8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8"
+          curl -sSfL "https://github.com/rhysd/actionlint/releases/download/v${ver}/actionlint_${ver}_linux_amd64.tar.gz" -o "$RUNNER_TEMP/actionlint.tar.gz"
+          echo "${sha256}  $RUNNER_TEMP/actionlint.tar.gz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/actionlint.tar.gz" -C "$RUNNER_TEMP" actionlint
+          sudo install -m 0755 "$RUNNER_TEMP/actionlint" /usr/local/bin/actionlint
+
+      - name: Build xray binary for lifecycle tests
+        run: cargo build --release --locked -p xray-cli
+
+      - name: Install Action dependencies
+        working-directory: action
+        run: npm ci
+
+      - name: Run Rust, Action, dist determinism, and workflow gates
+        run: just rust-check action-check ci-dist-diff ci-lint
+
   build:
     name: Build Static musl (${{ matrix.target }})
+    needs: plan
+    if: needs.plan.outputs.should_release == 'true'
     runs-on: ${{ matrix.runner }}
     permissions:
       contents: read
@@ -48,6 +303,7 @@ jobs:
         env:
           TARGET_NAME: ${{ matrix.target }}
           RUST_TARGET: ${{ matrix.rust_target }}
+          XRAY_VERSION: ${{ needs.plan.outputs.version }}
           MAX_ZST_BYTES: "614400"
         run: |
           set -euo pipefail
@@ -72,14 +328,20 @@ jobs:
           path: release-out/
 
   publish:
-    name: Publish GitHub Release
-    needs: build
-    if: startsWith(github.ref, 'refs/tags/v')
+    name: Tag & Publish GitHub Release
+    needs: [plan, verify, build]
+    if: needs.plan.outputs.should_release == 'true'
     runs-on: ubuntu-24.04
     permissions:
       contents: write
     timeout-minutes: 10
     steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
       - name: Download built artifacts
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -102,22 +364,78 @@ jobs:
             fi
           done
 
+      - name: Push release and moving major tags
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.plan.outputs.tag }}
+          MAJOR_TAG: ${{ needs.plan.outputs.major_tag }}
+          EXTRA_MAJOR_TAG: ${{ needs.plan.outputs.extra_major_tag }}
+          CREATE_TAG: ${{ needs.plan.outputs.create_tag }}
+        run: |
+          set -euo pipefail
+          TARGET_SHA="$(git rev-parse HEAD)"
+          AUTH_HEADER="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')"
+          git_auth() {
+            GIT_CONFIG_COUNT=1 \
+            GIT_CONFIG_KEY_0="http.https://github.com/.extraheader" \
+            GIT_CONFIG_VALUE_0="$AUTH_HEADER" \
+            git "$@"
+          }
+
+          git config user.name "WarmStash Release"
+          git config user.email "release@warmstash.com"
+
+          if [[ "$CREATE_TAG" == "true" ]]; then
+            git tag -a "$TAG" -m "WarmStash X-Ray ${TAG}" "$TARGET_SHA"
+            git_auth push origin "refs/tags/${TAG}"
+          fi
+
+          if [[ -n "$MAJOR_TAG" ]]; then
+            git tag -fa "$MAJOR_TAG" -m "WarmStash X-Ray ${TAG}" "$TARGET_SHA"
+            git_auth push --force origin "refs/tags/${MAJOR_TAG}"
+          fi
+
+          if [[ -n "$EXTRA_MAJOR_TAG" ]]; then
+            git tag -fa "$EXTRA_MAJOR_TAG" -m "WarmStash X-Ray ${TAG}" "$TARGET_SHA"
+            git_auth push --force origin "refs/tags/${EXTRA_MAJOR_TAG}"
+          fi
+
       - name: Create or update GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.plan.outputs.tag }}
+          MAJOR_TAG: ${{ needs.plan.outputs.major_tag }}
+          EXTRA_MAJOR_TAG: ${{ needs.plan.outputs.extra_major_tag }}
+          IS_PRERELEASE: ${{ needs.plan.outputs.is_prerelease }}
         run: |
           set -euo pipefail
-          tag="${GITHUB_REF#refs/tags/}"
-          if gh release view "$tag" >/dev/null 2>&1; then
-            gh release upload "$tag" release-assets/* --clobber
+          TARGET_SHA="$(git rev-parse HEAD)"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" release-assets/* --clobber
           else
-            prerelease_flag=""
-            if [[ "$tag" == *-* ]]; then
-              prerelease_flag="--prerelease"
+            create_args=(
+              "$TAG"
+              release-assets/*
+              --title "warmstash/xray ${TAG}"
+              --generate-notes
+              --verify-tag
+            )
+            if [[ "$IS_PRERELEASE" == "true" ]]; then
+              create_args+=(--prerelease)
             fi
-            gh release create "$tag" release-assets/* \
-              --title "warmstash/xray ${tag}" \
-              --generate-notes \
-              $prerelease_flag
+            gh release create "${create_args[@]}"
           fi
+
+          {
+            echo "### Published \`warmstash/xray\` release"
+            echo ""
+            echo "- **Tag:** \`${TAG}\`"
+            echo "- **Moving tag:** \`${MAJOR_TAG:-skipped}\`"
+            if [[ -n "$EXTRA_MAJOR_TAG" ]]; then
+              echo "- **Additional moving tag:** \`${EXTRA_MAJOR_TAG}\`"
+            fi
+            echo "- **Prerelease:** \`${IS_PRERELEASE}\`"
+            echo "- **Commit:** \`${TARGET_SHA}\`"
+            echo "- **Release:** https://github.com/${GH_REPO}/releases/tag/${TAG}"
+          } >> "$GITHUB_STEP_SUMMARY"
