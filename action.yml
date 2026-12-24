@@ -55,6 +55,18 @@ inputs:
     description: 'Override base URL for .zst binary distribution (set empty string to force GitHub Releases fallback).'
     required: false
     default: 'https://releases.warmstash.com'
+  upload-report:
+    description: 'Opt-in upload of xray-report.json to WarmStash Cloud via keyless GitHub OIDC (fail-open).'
+    required: false
+    default: 'false'
+  server-url:
+    description: 'WarmStash telemetry ingest base URL used when upload-report is true.'
+    required: false
+    default: 'https://ingest.warmstash.com'
+  oidc-audience:
+    description: 'OIDC audience requested when upload-report is true.'
+    required: false
+    default: 'warmstash.com'
 
 outputs:
   cpu-model:

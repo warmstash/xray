@@ -20,6 +20,9 @@ export interface ActionConfig {
   xrayVersion: string;
   xrayPath: string;
   binaryCdnUrl: string;
+  uploadReport: boolean;
+  serverUrl: string;
+  oidcAudience: string;
 }
 
 function parseBool(raw: string, defaultValue: boolean): boolean {
@@ -78,6 +81,9 @@ export function loadConfig(): ActionConfig {
     xrayVersion: core.getInput("xray-version") || "latest",
     xrayPath: core.getInput("xray-path"),
     binaryCdnUrl,
+    uploadReport: parseBool(core.getInput("upload-report"), false),
+    serverUrl: core.getInput("server-url") || "https://ingest.warmstash.com",
+    oidcAudience: core.getInput("oidc-audience") || "warmstash.com",
   };
 }
 

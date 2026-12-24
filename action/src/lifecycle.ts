@@ -4,6 +4,7 @@ import * as path from "node:path";
 import { fetchJobSteps } from "./api";
 import { uploadReportArtifact } from "./artifact";
 import { detectLinuxTarget, locateOrInstallXray } from "./binary";
+import { uploadXrayReport } from "./upload";
 import { loadConfig, resolveOutputPaths, resolveStateDir } from "./config";
 import * as core from "./core";
 import {
@@ -346,6 +347,15 @@ export async function runPost(overrides: LifecycleOverrides = {}): Promise<void>
         uploadFiles,
         overrides.fetchImpl,
       );
+    }
+
+    if (config.uploadReport) {
+      await uploadXrayReport({
+        reportJsonPath: summary.report_json_path,
+        serverUrl: config.serverUrl,
+        oidcAudience: config.oidcAudience,
+        fetchImpl: overrides.fetchImpl,
+      });
     }
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
