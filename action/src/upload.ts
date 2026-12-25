@@ -1,4 +1,3 @@
-import { execFileSync } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
 import { constants as zlibConstants, zstdCompressSync } from "node:zlib";
 import { assertHttpsUrl } from "./config";
@@ -50,26 +49,14 @@ export async function mintOidcToken(
 }
 
 function tryCompressZstd(raw: Buffer): Buffer | null {
-  if (typeof zstdCompressSync === "function") {
-    try {
-      const levelKey = (zlibConstants as { ZSTD_c_compressionLevel?: number })
-        .ZSTD_c_compressionLevel;
-      const out =
-        typeof levelKey === "number"
-          ? zstdCompressSync(raw, { params: { [levelKey]: 3 } })
-          : zstdCompressSync(raw);
-      return out.length > 0 && out.length < raw.length ? Buffer.from(out) : null;
-    } catch {
-      // Fall through to CLI fallback.
-    }
-  }
+  if (typeof zstdCompressSync !== "function") return null;
   try {
-    const out = execFileSync("zstd", ["-q", "-3", "--stdout"], {
-      input: raw,
-      timeout: 2000,
-      maxBuffer: 4 * 1024 * 1024,
-      stdio: ["pipe", "pipe", "ignore"],
-    });
+    const levelKey = (zlibConstants as { ZSTD_c_compressionLevel?: number })
+      .ZSTD_c_compressionLevel;
+    const out =
+      typeof levelKey === "number"
+        ? zstdCompressSync(raw, { params: { [levelKey]: 3 } })
+        : zstdCompressSync(raw);
     return out.length > 0 && out.length < raw.length ? Buffer.from(out) : null;
   } catch {
     return null;

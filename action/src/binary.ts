@@ -1,23 +1,17 @@
-import { spawn } from "node:child_process";
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import {
-  accessSync,
   chmodSync,
-  constants as fsConstants,
   createWriteStream,
   lstatSync,
   mkdirSync,
   renameSync,
   rmSync,
-  statSync,
   writeFileSync,
   type Stats,
   type WriteStream,
 } from "node:fs";
-import { request as httpRequest, type IncomingMessage } from "node:http";
-import { request as httpsRequest } from "node:https";
 import { tmpdir } from "node:os";
-import { delimiter, dirname, join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { createZstdDecompress } from "node:zlib";
 import { assertHttpsUrl } from "./config";
 import * as core from "./core";
@@ -133,38 +127,8 @@ function sanitizeVersion(version?: string): string {
   return trimmed;
 }
 
-function whichExecutable(name: string): string | null {
-  const dirs = (process.env["PATH"] || "").split(delimiter).filter(Boolean);
-  for (const dir of dirs) {
-    const candidate = join(dir, name);
-    try {
-      const stat = statSync(candidate);
-      if (stat.isFile()) {
-        accessSync(candidate, fsConstants.X_OK);
-        return candidate;
-      }
-    } catch {
-      // Ignore missing or non-executable entries.
-    }
-  }
-  return null;
-}
-
-function getNativeZstdDecompress(): (() => NodeJS.ReadWriteStream) | null {
-  return typeof createZstdDecompress === "function" ? createZstdDecompress : null;
-}
-
-let cachedZstdCli: boolean | undefined;
-
-function hasZstdCli(): boolean {
-  if (cachedZstdCli === undefined) {
-    cachedZstdCli = whichExecutable("zstd") !== null;
-  }
-  return cachedZstdCli;
-}
-
 function hasZstdDecompressor(): boolean {
-  return getNativeZstdDecompress() !== null || hasZstdCli();
+  return typeof createZstdDecompress === "function";
 }
 
 function hashesEqualHex(a: string, b: string): boolean {
@@ -182,22 +146,27 @@ function parseSha256Text(raw: string, url: string): string {
   return match[1].toLowerCase();
 }
 
-function parseHeaderSha256(resp: IncomingMessage): string | null {
-  const rawHeader = resp.headers["x-warmstash-sha256"];
-  const raw = (Array.isArray(rawHeader) ? rawHeader[0] : rawHeader)?.trim();
-  if (!raw) {
-    return null;
-  }
+function parseHeaderSha256(headers: Headers): string | null {
+  const raw = headers.get("x-warmstash-sha256")?.trim();
+  if (!raw) return null;
   const match = /^([a-fA-F0-9]{64})$/.exec(raw);
   return match?.[1] ? match[1].toLowerCase() : null;
 }
 
-async function openUrlStream(
+function headersToRecord(headers: Headers): Record<string, string> {
+  const out: Record<string, string> = {};
+  headers.forEach((v, k) => {
+    out[k] = v;
+  });
+  return out;
+}
+
+async function openUrl(
   initialUrl: string,
   allowedAuthOrigin: string | undefined,
   authToken: string | undefined,
   nullOnNotFound: boolean,
-): Promise<{ resp: IncomingMessage; finalUrl: string } | null> {
+): Promise<{ resp: Response; finalUrl: string; ac: AbortController } | null> {
   let currentUrl = initialUrl;
   let initialWasHttps = false;
   for (let i = 0; i <= 5; i++) {
@@ -216,57 +185,40 @@ async function openUrlStream(
       headers["Authorization"] = `Bearer ${authToken}`;
     }
 
-    const doRequest = parsed.protocol === "https:" ? httpsRequest : httpRequest;
-    const resp = await new Promise<IncomingMessage>((resolveReq, reject) => {
-      let settled = false;
-      const req = doRequest(parsed, { method: "GET", headers });
-      const timer = setTimeout(() => {
-        req.destroy(new Error(`HTTP timeout fetching ${currentUrl}`));
-      }, HEADER_TIMEOUT_MS);
-
-      const finishErr = (err: Error) => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(timer);
-        reject(err);
-      };
-      req.once("response", (res) => {
-        if (settled) {
-          res.destroy();
-          return;
-        }
-        settled = true;
-        clearTimeout(timer);
-        req.off("error", finishErr);
-        req.on("error", (err) => {
-          if (!res.destroyed) res.destroy(err);
-        });
-        resolveReq(res);
+    const ac = new AbortController();
+    const timer = setTimeout(() => {
+      ac.abort(new Error(`HTTP timeout fetching ${currentUrl}`));
+    }, HEADER_TIMEOUT_MS);
+    let resp: Response;
+    try {
+      resp = await fetch(parsed, {
+        method: "GET",
+        headers,
+        redirect: "manual",
+        signal: ac.signal,
       });
-      req.once("error", finishErr);
-      req.end();
-    });
+    } finally {
+      clearTimeout(timer);
+    }
 
-    const status = resp.statusCode ?? 0;
-    if (status >= 300 && status < 400) {
-      const loc = resp.headers["location"];
-      const next = Array.isArray(loc) ? loc[0] : loc;
-      resp.destroy();
+    if (resp.status >= 300 && resp.status < 400) {
+      const next = resp.headers.get("location");
+      void resp.body?.cancel().catch(() => {});
       if (!next) {
-        throw new Error(`HTTP ${status} redirect missing Location from ${currentUrl}`);
+        throw new Error(`HTTP ${resp.status} redirect missing Location from ${currentUrl}`);
       }
       currentUrl = new URL(next, currentUrl).toString();
       continue;
     }
-    if (nullOnNotFound && status === 404) {
-      resp.destroy();
+    if (nullOnNotFound && resp.status === 404) {
+      void resp.body?.cancel().catch(() => {});
       return null;
     }
-    if (status < 200 || status >= 300) {
-      resp.destroy();
-      throw new Error(`HTTP ${status} fetching ${currentUrl}`);
+    if (!resp.ok) {
+      void resp.body?.cancel().catch(() => {});
+      throw new Error(`HTTP ${resp.status} fetching ${currentUrl}`);
     }
-    return { resp, finalUrl: currentUrl };
+    return { resp, finalUrl: currentUrl, ac };
   }
   throw new Error(`Too many redirects fetching ${initialUrl}`);
 }
@@ -276,32 +228,32 @@ async function fetchTextBounded(
   allowedAuthOrigin: string | undefined,
   authToken: string | undefined,
 ): Promise<string> {
-  const opened = await openUrlStream(url, allowedAuthOrigin, authToken, false);
-  if (!opened) {
-    throw new Error(`HTTP 404 fetching ${url}`);
-  }
-  const { resp, finalUrl } = opened;
-  const chunks: Buffer[] = [];
+  const opened = await openUrl(url, allowedAuthOrigin, authToken, false);
+  if (!opened) throw new Error(`HTTP 404 fetching ${url}`);
+  const { resp, finalUrl, ac } = opened;
+  const reader = resp.body?.getReader();
+  if (!reader) return "";
+  const chunks: Uint8Array[] = [];
   let total = 0;
   const timer = setTimeout(() => {
-    resp.destroy(new Error(`Timeout reading ${finalUrl}`));
+    const err = new Error(`Timeout reading ${finalUrl}`);
+    ac.abort(err);
+    void reader.cancel(err).catch(() => {});
   }, STREAM_TIMEOUT_MS);
   try {
-    for await (const chunk of resp) {
-      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-      total += buf.length;
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
       if (total > MAX_CHECKSUM_BYTES) {
         throw new Error(`Checksum payload exceeded limit from ${finalUrl}`);
       }
-      chunks.push(buf);
-    }
-    if (!resp.complete) {
-      throw new Error(`Truncated checksum response from ${finalUrl}`);
+      chunks.push(value);
     }
     return Buffer.concat(chunks).toString("utf8");
   } finally {
     clearTimeout(timer);
-    resp.destroy();
+    void reader.cancel().catch(() => {});
   }
 }
 
@@ -322,9 +274,7 @@ function waitForDrain(
     const cleanup = () => {
       stream.off("drain", onDrain);
       stream.off("error", onError);
-      if (allowClose) {
-        stream.off("close", onClose);
-      }
+      if (allowClose) stream.off("close", onClose);
     };
     const onDrain = () => {
       cleanup();
@@ -340,9 +290,7 @@ function waitForDrain(
     };
     stream.on("drain", onDrain);
     stream.on("error", onError);
-    if (allowClose) {
-      stream.on("close", onClose);
-    }
+    if (allowClose) stream.on("close", onClose);
   });
 }
 
@@ -354,183 +302,130 @@ function closeWriteStream(out: WriteStream): Promise<void> {
   });
 }
 
-async function streamPlainToFile(
-  resp: IncomingMessage,
+async function streamResponseToFile(
+  resp: Response,
   sourceUrl: string,
   destPath: string,
+  ac: AbortController,
+  zst: boolean,
 ): Promise<StreamResult> {
-  const headerSha256 = parseHeaderSha256(resp);
-  const cdnHeaders = parseCdnPlacementHeaders(resp.headers);
-  const hash = createHash("sha256");
-  const out = createWriteStream(destPath, { mode: 0o755 });
-  let total = 0;
-  const startedAt = Date.now();
-  const timer = setTimeout(() => {
-    const err = new Error(`Download timed out for ${sourceUrl}`);
-    resp.destroy(err);
-    out.destroy(err);
-  }, STREAM_TIMEOUT_MS);
-
-  try {
-    for await (const chunk of resp) {
-      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-      total += buf.length;
-      if (total > MAX_DECOMPRESSED_BINARY_BYTES) {
-        throw new Error(`Downloaded binary exceeded ${MAX_DECOMPRESSED_BINARY_BYTES} bytes`);
-      }
-      hash.update(buf);
-      if (!out.write(buf)) {
-        await waitForDrain(out, false);
-      }
-    }
-    if (!resp.complete) {
-      throw new Error(`Truncated binary response from ${sourceUrl}`);
-    }
-    await closeWriteStream(out);
-  } catch (err) {
-    resp.destroy();
-    out.destroy();
-    throw err;
-  } finally {
-    clearTimeout(timer);
-  }
-
-  const digest = hash.digest("hex").toLowerCase();
-  return {
-    compressedSha256: digest,
-    decompressedSha256: digest,
-    decompressedBytes: total,
-    headerSha256,
-    sourceUrl,
-    ...cdnHeaders,
-    downloadRttMs: Math.max(0, Date.now() - startedAt),
-  };
-}
-
-async function streamZstToFile(
-  resp: IncomingMessage,
-  sourceUrl: string,
-  destPath: string,
-): Promise<StreamResult> {
-  const headerSha256 = parseHeaderSha256(resp);
-  const cdnHeaders = parseCdnPlacementHeaders(resp.headers);
+  const headerSha256 = parseHeaderSha256(resp.headers);
+  const cdnHeaders = parseCdnPlacementHeaders(headersToRecord(resp.headers));
   const startedAt = Date.now();
   const compressedHash = createHash("sha256");
-  const decompressedHash = createHash("sha256");
+  const decompressedHash = zst ? createHash("sha256") : compressedHash;
   let total = 0;
 
-  const nativeFactory = getNativeZstdDecompress();
+  const reader = resp.body?.getReader();
   const out = createWriteStream(destPath, { mode: 0o755 });
-  let input: NodeJS.WritableStream & { destroyed?: boolean; writableEnded?: boolean };
-  let output: NodeJS.ReadableStream;
-  let abortDecoder: (err?: Error) => void;
-  let waitDone: Promise<void>;
-
-  if (nativeFactory) {
-    const decoder = nativeFactory() as NodeJS.ReadWriteStream & {
-      destroyed?: boolean;
-      writableEnded?: boolean;
-      destroy?: (err?: Error) => void;
-    };
-    input = decoder;
-    output = decoder;
-    abortDecoder = (err) => decoder.destroy?.(err);
-    waitDone = new Promise<void>((resolve, reject) => {
-      const done = () => {
-        decoder.off("error", onErr);
-        decoder.off("end", done);
-        decoder.off("close", done);
-        resolve();
-      };
-      const onErr = (err: Error) => {
-        resp.destroy(err);
-        out.destroy(err);
-        reject(err);
-      };
-      decoder.once("error", onErr);
-      decoder.once("end", done);
-      decoder.once("close", done);
-    });
-  } else {
-    const child = spawn("zstd", ["-d", "--stdout"], {
-      stdio: ["pipe", "pipe", "ignore"],
-    });
-    child.stdin.on("error", () => {});
-    input = child.stdin;
-    output = child.stdout;
-    abortDecoder = () => {
-      try {
-        child.kill("SIGKILL");
-      } catch {
-        // Ignore kill failure.
-      }
-    };
-    waitDone = new Promise<void>((resolve, reject) => {
-      child.once("error", reject);
-      child.once("close", (code) => {
-        if (code === 0) resolve();
-        else reject(new Error(`zstd exited with code ${code}`));
-      });
-    });
+  const decoder =
+    zst && typeof createZstdDecompress === "function"
+      ? (createZstdDecompress() as NodeJS.ReadWriteStream & {
+          destroyed?: boolean;
+          writableEnded?: boolean;
+          destroy?: (err?: Error) => void;
+        })
+      : null;
+  if (zst && !decoder) {
+    out.destroy();
+    void reader?.cancel().catch(() => {});
+    throw new Error("Native zstd decompressor unavailable");
   }
-  waitDone.catch(() => {});
 
   const timer = setTimeout(() => {
     const err = new Error(`Download timed out for ${sourceUrl}`);
-    resp.destroy(err);
+    ac.abort(err);
+    void reader?.cancel(err).catch(() => {});
+    decoder?.destroy?.(err);
     out.destroy(err);
-    abortDecoder(err);
   }, STREAM_TIMEOUT_MS);
 
-  const readOut = (async () => {
-    for await (const chunk of output) {
-      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-      total += buf.length;
-      if (total > MAX_DECOMPRESSED_BINARY_BYTES) {
-        const err = new Error(`Decompressed binary exceeded ${MAX_DECOMPRESSED_BINARY_BYTES} bytes`);
-        abortDecoder(err);
-        throw err;
-      }
-      decompressedHash.update(buf);
-      if (!out.write(buf)) {
-        await waitForDrain(out, false);
-      }
+  const checkLimit = (n: number) => {
+    total += n;
+    if (total > MAX_DECOMPRESSED_BINARY_BYTES) {
+      const err = new Error(
+        `Downloaded binary exceeded ${MAX_DECOMPRESSED_BINARY_BYTES} bytes`,
+      );
+      decoder?.destroy?.(err);
+      throw err;
     }
-    await closeWriteStream(out);
-  })();
-
-  const feedIn = (async () => {
-    try {
-      for await (const chunk of resp) {
-        if (input.destroyed || input.writableEnded) break;
-        const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-        compressedHash.update(buf);
-        if (!input.write(buf)) {
-          await waitForDrain(input, true);
-        }
-      }
-      if (!resp.complete) {
-        throw new Error(`Truncated .zst response from ${sourceUrl}`);
-      }
-    } finally {
-      input.end();
-    }
-  })();
+  };
 
   try {
-    await Promise.all([feedIn, readOut, waitDone]);
+    if (!decoder) {
+      if (reader) {
+        for (;;) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          checkLimit(value.byteLength);
+          compressedHash.update(value);
+          if (!out.write(value)) await waitForDrain(out, false);
+        }
+      }
+      await closeWriteStream(out);
+    } else {
+      const waitDone = new Promise<void>((resolve, reject) => {
+        const done = () => {
+          decoder.off("error", onErr);
+          decoder.off("end", done);
+          decoder.off("close", done);
+          resolve();
+        };
+        const onErr = (err: Error) => {
+          void reader?.cancel(err).catch(() => {});
+          out.destroy(err);
+          reject(err);
+        };
+        decoder.once("error", onErr);
+        decoder.once("end", done);
+        decoder.once("close", done);
+      });
+      waitDone.catch(() => {});
+
+      const readOut = (async () => {
+        for await (const chunk of decoder) {
+          const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+          checkLimit(buf.length);
+          decompressedHash.update(buf);
+          if (!out.write(buf)) await waitForDrain(out, false);
+        }
+        await closeWriteStream(out);
+      })();
+
+      const feedIn = (async () => {
+        try {
+          if (reader) {
+            for (;;) {
+              if (decoder.destroyed || decoder.writableEnded) break;
+              const { done, value } = await reader.read();
+              if (done) break;
+              compressedHash.update(value);
+              if (!decoder.write(value)) await waitForDrain(decoder, true);
+            }
+          }
+        } finally {
+          decoder.end();
+        }
+      })();
+
+      await Promise.all([feedIn, readOut, waitDone]);
+    }
   } catch (err) {
-    resp.destroy();
+    void reader?.cancel().catch(() => {});
+    decoder?.destroy?.();
     out.destroy();
-    abortDecoder();
     throw err;
   } finally {
     clearTimeout(timer);
   }
 
+  const compressedSha256 = compressedHash.digest("hex").toLowerCase();
+  const decompressedSha256 = zst
+    ? decompressedHash.digest("hex").toLowerCase()
+    : compressedSha256;
   return {
-    compressedSha256: compressedHash.digest("hex").toLowerCase(),
-    decompressedSha256: decompressedHash.digest("hex").toLowerCase(),
+    compressedSha256,
+    decompressedSha256,
     decompressedBytes: total,
     headerSha256,
     sourceUrl,
@@ -575,14 +470,14 @@ async function downloadAndVerify(
         );
         checksumPromise.catch(() => {});
       }
-      const zstOpened = await openUrlStream(
+      const zstOpened = await openUrl(
         src.zstUrl,
         src.allowedAuthOrigin,
         authToken,
         true,
       ).catch(() => null);
       if (zstOpened) {
-        if (!parseHeaderSha256(zstOpened.resp) && !checksumPromise) {
+        if (!parseHeaderSha256(zstOpened.resp.headers) && !checksumPromise) {
           checksumPromise = fetchTextBounded(
             src.checksumUrl,
             src.allowedAuthOrigin,
@@ -591,7 +486,13 @@ async function downloadAndVerify(
           checksumPromise.catch(() => {});
         }
         try {
-          streamed = await streamZstToFile(zstOpened.resp, src.zstUrl, tmpPath);
+          streamed = await streamResponseToFile(
+            zstOpened.resp,
+            src.zstUrl,
+            tmpPath,
+            zstOpened.ac,
+            true,
+          );
         } catch {
           rmSync(tmpPath, { force: true });
           streamed = undefined;
@@ -600,7 +501,7 @@ async function downloadAndVerify(
     }
 
     if (!streamed) {
-      const binOpened = await openUrlStream(
+      const binOpened = await openUrl(
         src.binaryUrl,
         src.allowedAuthOrigin,
         authToken,
@@ -609,7 +510,7 @@ async function downloadAndVerify(
       if (!binOpened) {
         throw new Error(`HTTP 404 fetching ${src.binaryUrl}`);
       }
-      if (!parseHeaderSha256(binOpened.resp) && !checksumPromise) {
+      if (!parseHeaderSha256(binOpened.resp.headers) && !checksumPromise) {
         checksumPromise = fetchTextBounded(
           src.checksumUrl,
           src.allowedAuthOrigin,
@@ -617,7 +518,13 @@ async function downloadAndVerify(
         );
         checksumPromise.catch(() => {});
       }
-      streamed = await streamPlainToFile(binOpened.resp, src.binaryUrl, tmpPath);
+      streamed = await streamResponseToFile(
+        binOpened.resp,
+        src.binaryUrl,
+        tmpPath,
+        binOpened.ac,
+        false,
+      );
     }
 
     if (streamed.decompressedBytes === 0) {

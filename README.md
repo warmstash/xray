@@ -32,7 +32,7 @@ On macOS and Windows matrix runners, `xray` gracefully emits a basic hardware/du
 
 - `action.yml`: GitHub Action metadata (`node24`, `pre`/`main`/`post` with `pre-if`/`post-if: always()`).
 - `action/`: Zero-runtime-dependency TypeScript wrapper (`core`, `config`, `binary`, `api`, `fallback`, `lifecycle`).
-- `dist/`: Committed minified esbuild bundles (`pre.js`, `main.js`, `post.js`, `<60 KiB` total).
+- `dist/`: Committed minified esbuild bundle (`bundle.js`) and entrypoint shims (`pre.js`, `main.js`, `post.js`, `<48 KiB` total).
 - `crates/xray-protocol`: Canonical `schema_version: "1.0"` structs and handoff state types.
 - `crates/xray-sampler`: Linux `/proc`, `/sys`, PSI, `statvfs`, `CONFIG_PROC_CHILDREN` subtree tracking, strict allowlist-only `argv` redactor, and background daemon.
 - `crates/xray-report`: Bounded `<100 ms` workspace forensics, step alignment, sub-stage marker splitting, stage footprint & Amdahl breakdown, 7 bottleneck badges, grouped tool rollups, Failure Autopsy, deterministic rules `XRAY-001`–`XRAY-013`, Markdown + Mermaid renderer, `diff`, and standalone HTML report.

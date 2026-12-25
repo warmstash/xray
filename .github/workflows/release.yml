@@ -306,7 +306,8 @@ jobs:
       - name: Install Rust
         uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
-          toolchain: stable
+          toolchain: nightly-2026-12-25
+          components: rust-src
           targets: ${{ matrix.rust_target }}
 
       - name: Install musl-tools and zstd
@@ -317,10 +318,11 @@ jobs:
           TARGET_NAME: ${{ matrix.target }}
           RUST_TARGET: ${{ matrix.rust_target }}
           XRAY_VERSION: ${{ needs.plan.outputs.version }}
-          MAX_ZST_BYTES: "614400"
+          MAX_ZST_BYTES: "491520"
+          RUSTFLAGS: "-Z unstable-options -C panic=immediate-abort -Z location-detail=none -C linker-features=+lld -C link-arg=-Wl,--icf=all"
         run: |
           set -euo pipefail
-          cargo build --release --locked --target "$RUST_TARGET" -p xray-cli
+          cargo build --release --locked --target "$RUST_TARGET" -Z build-std=std,panic_abort -p xray-cli
           mkdir -p release-out
           raw="release-out/xray-${TARGET_NAME}"
           cp "target/${RUST_TARGET}/release/xray" "$raw"
@@ -411,7 +413,7 @@ jobs:
             DIST_INDEX="$(mktemp)"
             trap 'rm -f "$DIST_INDEX"' EXIT
             GIT_INDEX_FILE="$DIST_INDEX" git read-tree --empty
-            for dist_file in action.yml README.md LICENSE-APACHE LICENSE-MIT dist/pre.js dist/main.js dist/post.js; do
+            for dist_file in action.yml README.md LICENSE-APACHE LICENSE-MIT dist/bundle.js dist/pre.js dist/main.js dist/post.js; do
               blob_sha="$(git rev-parse "${TARGET_SHA}:${dist_file}")"
               GIT_INDEX_FILE="$DIST_INDEX" git update-index --add --cacheinfo "100644,${blob_sha},${dist_file}"
             done
