@@ -3,7 +3,7 @@ import * as http from "node:http";
 import * as os from "node:os";
 import * as path from "node:path";
 import * as assert from "node:assert/strict";
-import { describe, it } from "node:test";
+import { before, describe, it } from "node:test";
 import { runMain, runPost, runPre } from "../src/lifecycle";
 
 const REAL_BIN = path.resolve(__dirname, "../../target/release/xray");
@@ -70,6 +70,12 @@ function parseOutputs(filePath: string): Record<string, string> {
 }
 
 describe("lifecycle & chaos tests", () => {
+  before(() => {
+    if (process.platform !== "win32" && fs.existsSync(REAL_BIN)) {
+      fs.chmodSync(REAL_BIN, 0o755);
+    }
+  });
+
   it("runs full Linux happy path with real xray binary", async () => {
     if (!fs.existsSync(REAL_BIN)) {
       throw new Error(`Expected compiled binary at ${REAL_BIN}`);

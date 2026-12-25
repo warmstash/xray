@@ -36,6 +36,80 @@ export interface LocateXrayOptions {
   authOrigin?: string;
 }
 
+function isLoopbackHost(hostname: string): boolean {
+  const h = hostname.trim().toLowerCase().replace(/^\[|\]$/g, "");
+  return h === "localhost" || h === "127.0.0.1" || h === "::1";
+}
+
+export function assertHttpsUrl(
+  rawUrl: string,
+  label: string,
+  env: NodeJS.ProcessEnv = process.env,
+): URL {
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    throw new Error(`Invalid ${label} "${rawUrl}": must be a valid URL`);
+  }
+  const allowInsecure = env["WARMSTASH_ALLOW_INSECURE_HTTP"] === "1";
+  if (parsed.protocol === "https:") {
+    return parsed;
+  }
+  if (
+    parsed.protocol === "http:" &&
+    (isLoopbackHost(parsed.hostname) || allowInsecure)
+  ) {
+    return parsed;
+  }
+  throw new Error(
+    `Insecure ${label} "${rawUrl}" rejected: https:// is required`,
+  );
+}
+
+const posixUid = (): number | undefined =>
+  process.platform !== "win32" && typeof process.getuid === "function"
+    ? process.getuid()
+    : undefined;
+
+export function isTrustedStat(stat: fs.Stats, modeMask = 0o022): boolean {
+  if (stat.isSymbolicLink()) return false;
+  const uid = posixUid();
+  return (
+    uid === undefined ||
+    ((stat.uid === uid || stat.uid === 0) && (stat.mode & modeMask) === 0)
+  );
+}
+
+export function isTrustedExecutableFile(filePath: string): boolean {
+  try {
+    const s = fs.lstatSync(filePath);
+    return s.isFile() && s.size > 0 && isTrustedStat(s);
+  } catch {
+    return false;
+  }
+}
+
+export function ensureScopedTempDir(prefix: string): string {
+  const uid = posixUid();
+  const dir = path.join(
+    os.tmpdir(),
+    uid === undefined ? prefix : `${prefix}-${uid}`,
+  );
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  if (uid !== undefined) {
+    let s = fs.lstatSync(dir);
+    if (s.isDirectory() && !s.isSymbolicLink() && (s.mode & 0o077) !== 0) {
+      fs.chmodSync(dir, 0o700);
+      s = fs.lstatSync(dir);
+    }
+    if (!s.isDirectory() || !isTrustedStat(s, 0o077)) {
+      throw new Error(`Unsafe directory: ${dir}`);
+    }
+  }
+  return dir;
+}
+
 export function detectLinuxTarget(
   platform: NodeJS.Platform = process.platform,
   arch: string = process.arch,
@@ -124,10 +198,15 @@ async function openUrlStream(
   nullOnNotFound: boolean,
 ): Promise<{ resp: http.IncomingMessage; finalUrl: string } | null> {
   let currentUrl = initialUrl;
+  let initialWasHttps = false;
   for (let i = 0; i <= 5; i++) {
-    const parsed = new URL(currentUrl);
-    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
-      throw new Error(`Unsupported protocol "${parsed.protocol}" for ${currentUrl}`);
+    const parsed = assertHttpsUrl(currentUrl, "xray binary URL");
+    if (i === 0) {
+      initialWasHttps = parsed.protocol === "https:";
+    } else if (initialWasHttps && parsed.protocol !== "https:") {
+      throw new Error(
+        `Refusing insecure redirect downgrade from https to ${parsed.protocol} (${currentUrl})`,
+      );
     }
     const headers: Record<string, string> = {
       "User-Agent": "warmstash-xray-action/1.0",
@@ -487,6 +566,7 @@ async function downloadAndVerify(
       throw new Error(`Downloaded empty xray binary from ${streamed.sourceUrl}`);
     }
 
+    let verifiedHex: string;
     if (streamed.headerSha256) {
       const ok =
         hashesEqualHex(streamed.headerSha256, streamed.decompressedSha256) ||
@@ -496,6 +576,7 @@ async function downloadAndVerify(
           `SHA-256 mismatch for xray (${streamed.sourceUrl})`,
         );
       }
+      verifiedHex = streamed.decompressedSha256;
     } else {
       const text = await (checksumPromise ??
         fetchTextBounded(src.checksumUrl, src.allowedAuthOrigin, authToken));
@@ -508,10 +589,18 @@ async function downloadAndVerify(
           `SHA-256 mismatch for xray (${streamed.sourceUrl}): expected ${expected}, got ${streamed.decompressedSha256}`,
         );
       }
+      verifiedHex = streamed.decompressedSha256;
     }
 
     fs.chmodSync(tmpPath, 0o755);
     fs.renameSync(tmpPath, cachedBinPath);
+    const sidecar = `${cachedBinPath}.verified.sha256`;
+    fs.rmSync(sidecar, { force: true });
+    fs.writeFileSync(sidecar, `${verifiedHex}\n`, {
+      encoding: "utf8",
+      flag: "wx",
+      mode: 0o600,
+    });
     return cachedBinPath;
   } catch (err) {
     fs.rmSync(tmpPath, { force: true });
@@ -531,17 +620,19 @@ export async function locateOrInstallXray(
   // 1. Explicit path input.
   if (opts.explicitPath) {
     const resolved = path.resolve(opts.explicitPath);
-    if (fs.existsSync(resolved) && fs.statSync(resolved).isFile()) {
+    if (isTrustedExecutableFile(resolved)) {
       return resolved;
     }
-    throw new Error(`Configured xray-path "${opts.explicitPath}" not found`);
+    throw new Error(
+      `Configured xray-path "${opts.explicitPath}" not found or untrusted`,
+    );
   }
 
-  // 2. Optional local dev candidates.
-  const skipLocal =
-    opts.skipLocalDiscovery === true ||
-    process.env["WARMSTASH_XRAY_SKIP_LOCAL_DISCOVERY"] === "1";
-  if (!skipLocal) {
+  // 2. Local dev discovery is disabled by default; explicit opt-in only.
+  const allowLocal =
+    opts.skipLocalDiscovery === false ||
+    process.env["WARMSTASH_XRAY_ALLOW_LOCAL_BINARY"] === "1";
+  if (allowLocal && opts.skipLocalDiscovery !== true) {
     const candidates = [
       path.resolve("target/release/xray"),
       path.resolve("../target/release/xray"),
@@ -549,17 +640,17 @@ export async function locateOrInstallXray(
       path.resolve("../target/debug/xray"),
     ];
     for (const c of candidates) {
-      if (fs.existsSync(c) && fs.statSync(c).isFile()) {
+      if (isTrustedExecutableFile(c)) {
         return c;
       }
     }
   }
 
-  // 3. Tool cache hit.
+  // 3. Tool cache hit (in private managed directory).
   const cacheRoot =
     opts.toolCacheDir?.trim() ||
     process.env["RUNNER_TOOL_CACHE"]?.trim() ||
-    path.join(os.tmpdir(), "warmstash-xray-cache");
+    ensureScopedTempDir("warmstash-xray-cache");
   const cachedBinPath = path.join(
     cacheRoot,
     "warmstash-xray",
@@ -567,14 +658,12 @@ export async function locateOrInstallXray(
     target,
     "xray",
   );
-  if (fs.existsSync(cachedBinPath)) {
-    const st = fs.statSync(cachedBinPath);
-    if (st.isFile() && st.size > 0) {
-      if ((st.mode & 0o111) === 0) {
-        fs.chmodSync(cachedBinPath, 0o755);
-      }
-      return cachedBinPath;
+  if (isTrustedExecutableFile(cachedBinPath)) {
+    const st = fs.lstatSync(cachedBinPath);
+    if ((st.mode & 0o111) === 0) {
+      fs.chmodSync(cachedBinPath, 0o755);
     }
+    return cachedBinPath;
   }
 
   // 4. Remote download (CDN first, GitHub Releases fallback).

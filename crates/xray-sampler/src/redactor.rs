@@ -211,7 +211,7 @@ fn normalize_basename(raw: &str) -> Option<String> {
     Some(stripped.to_string())
 }
 
-fn looks_like_secret_name(s: &str) -> bool {
+pub fn looks_like_secret_name(s: &str) -> bool {
     const PREFIXES: &[&str] = &[
         "ghp_",
         "gho_",
@@ -219,20 +219,39 @@ fn looks_like_secret_name(s: &str) -> bool {
         "ghu_",
         "github_pat_",
         "glpat-",
+        "glc_",
         "akia",
+        "asia",
+        "aiza",
+        "npm_",
+        "pypi-",
+        "whsec_",
+        "bearer",
         "sk-",
         "xox",
         "eyj",
     ];
-    if PREFIXES.iter().any(|p| s.starts_with(p)) {
+    let lower = s.to_ascii_lowercase();
+    if PREFIXES.iter().any(|p| lower.starts_with(p)) {
         return true;
     }
     let hex_chars = s.bytes().filter(u8::is_ascii_hexdigit).count();
     let has_digit = s.bytes().any(|b| b.is_ascii_digit());
+    let has_upper = s.bytes().any(|b| b.is_ascii_uppercase());
+    let has_lower = s.bytes().any(|b| b.is_ascii_lowercase());
     if s.len() >= 16 && hex_chars == s.len() {
         return true;
     }
-    s.len() >= 20 && has_digit && !s.contains('-') && !s.contains('_') && !s.contains('.')
+    if s.len() >= 20 && has_digit && !s.contains('-') && !s.contains('_') && !s.contains('.') {
+        return true;
+    }
+    // Base64url-style high-entropy tokens containing '-'/'_' (mixed case + digits, >= 28 chars).
+    s.len() >= 28
+        && has_digit
+        && has_upper
+        && has_lower
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
 fn find_safe_cmake_generator<'a>(argv: &'a [&'a str]) -> Option<&'a str> {

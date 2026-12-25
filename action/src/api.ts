@@ -1,3 +1,4 @@
+import { assertHttpsUrl } from "./binary";
 import * as core from "./core";
 
 export interface ApiStepRecord {
@@ -55,15 +56,31 @@ export async function fetchJobSteps(
   if (!opts.token || !opts.repository || !opts.runId) {
     return null;
   }
-  const apiBase = (
+  if (!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(opts.repository.trim())) {
+    core.info("xray: skipping step-name overlay (invalid repository format)");
+    return null;
+  }
+  core.setSecret(opts.token);
+  const rawApiBase = (
     opts.apiBaseUrl ||
     process.env["GITHUB_API_URL"] ||
     "https://api.github.com"
   ).replace(/\/+$/, "");
+  let apiBase: string;
+  try {
+    apiBase = assertHttpsUrl(rawApiBase, "GITHUB_API_URL")
+      .toString()
+      .replace(/\/+$/, "");
+  } catch (err) {
+    core.info(
+      `xray: skipping step-name overlay (${err instanceof Error ? err.message : String(err)})`,
+    );
+    return null;
+  }
   const suffix = opts.runAttempt
     ? `/runs/${encodeURIComponent(opts.runId)}/attempts/${encodeURIComponent(opts.runAttempt)}/jobs?per_page=100`
     : `/runs/${encodeURIComponent(opts.runId)}/jobs?per_page=100`;
-  const url = `${apiBase}/repos/${opts.repository}/actions${suffix}`;
+  const url = `${apiBase}/repos/${opts.repository.trim()}/actions${suffix}`;
   const doFetch = opts.fetchImpl ?? fetch;
   const timeoutMs = opts.timeoutMs ?? 3000;
 

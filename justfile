@@ -72,6 +72,7 @@ build-release:
     #!/usr/bin/env bash
     set -euo pipefail
     cargo build --release -p xray-cli
+    chmod 0755 target/release/xray
     zstd -19 -f target/release/xray -o target/release/xray.zst
     ls -lh target/release/xray target/release/xray.zst
     zst_bytes=$(wc -c < target/release/xray.zst)

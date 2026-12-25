@@ -19,7 +19,7 @@ use xray_report::{
     build_report, diff_reports, parse_annotations_text, parse_markers_text, render_diff_markdown,
     render_html_report, render_markdown_summary, run_workspace_forensics, BuildReportInput,
 };
-use xray_sampler::hardware::utc_now_ms;
+use xray_sampler::hardware::{ensure_private_state_dir, utc_now_ms, write_bytes_atomic_private};
 use xray_sampler::proc_parsers::format_rfc3339_utc_ms;
 use xray_sampler::{
     capture_init_state, load_init_state, run_sampler_daemon, write_json_atomic, DaemonConfig,
@@ -1058,15 +1058,10 @@ fn overlay_gha_env(ctx: &mut RunContextInput) {
 fn write_text_atomic(path: &Path, text: &str) -> Result<(), Box<dyn std::error::Error>> {
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent)?;
+            ensure_private_state_dir(parent)?;
         }
     }
-    let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
-    fs::write(&tmp, text)?;
-    if let Err(err) = fs::rename(&tmp, path) {
-        let _ = fs::remove_file(&tmp);
-        return Err(Box::new(err));
-    }
+    write_bytes_atomic_private(path, text.as_bytes())?;
     Ok(())
 }
 

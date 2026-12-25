@@ -3,6 +3,9 @@
 [graph]
 all-features = false
 
+[advisories]
+yanked = "deny"
+
 [licenses]
 allow = [
     "MIT",

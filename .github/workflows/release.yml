@@ -35,6 +35,7 @@ concurrency:
 jobs:
   plan:
     name: Compute Release Version & Tags
+    if: startsWith(github.ref, 'refs/tags/v') || github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -96,6 +97,10 @@ jobs:
             fi
             CREATE_TAG="false"
           elif [[ "$EVENT_NAME" == "workflow_dispatch" && -n "$INPUT_TAG" ]]; then
+            if [[ "${GITHUB_REF:-}" != "refs/heads/main" && "${GITHUB_REF:-}" != refs/tags/v* ]]; then
+              echo "::error::Releases may only be dispatched from main or a version tag (got '${GITHUB_REF:-}')."
+              exit 1
+            fi
             TAG="$INPUT_TAG"
             if [[ ! "$TAG" =~ $SEMVER_RE ]]; then
               echo "::error::Invalid input tag '${TAG}'. Expected vMAJOR.MINOR.PATCH (with optional -prerelease suffix)."
@@ -330,10 +335,13 @@ jobs:
   publish:
     name: Tag & Publish GitHub Release
     needs: [plan, verify, build]
-    if: needs.plan.outputs.should_release == 'true'
+    if: needs.plan.outputs.should_release == 'true' && (startsWith(github.ref, 'refs/tags/v') || github.ref == 'refs/heads/main')
+    environment: release
     runs-on: ubuntu-24.04
     permissions:
       contents: write
+      id-token: write
+      attestations: write
     timeout-minutes: 10
     steps:
       - name: Checkout repository
@@ -375,6 +383,7 @@ jobs:
           set -euo pipefail
           TARGET_SHA="$(git rev-parse HEAD)"
           AUTH_HEADER="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')"
+          echo "::add-mask::${AUTH_HEADER}"
           git_auth() {
             GIT_CONFIG_COUNT=1 \
             GIT_CONFIG_KEY_0="http.https://github.com/.extraheader" \
@@ -439,3 +448,8 @@ jobs:
             echo "- **Commit:** \`${TARGET_SHA}\`"
             echo "- **Release:** https://github.com/${GH_REPO}/releases/tag/${TAG}"
           } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@96278af6caaf10aea03fd8d33a09a777ca52d62f # v3.2.0
+        with:
+          subject-path: release-assets/*

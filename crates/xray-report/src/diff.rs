@@ -167,13 +167,57 @@ pub fn diff_reports(base: &XrayReport, head: &XrayReport) -> ReportDiff {
 
 /// Renders a `ReportDiff` as clean GitHub-flavored Markdown.
 #[must_use]
+fn sanitize_md_plain(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' {
+            if chars.peek() == Some(&'[') {
+                let _ = chars.next();
+                for esc in chars.by_ref() {
+                    if esc.is_ascii_alphabetic() {
+                        break;
+                    }
+                }
+            } else if chars.peek() == Some(&']') {
+                let _ = chars.next();
+                while let Some(esc) = chars.next() {
+                    if esc == '\x07' {
+                        break;
+                    }
+                    if esc == '\x1b' && chars.peek() == Some(&'\\') {
+                        let _ = chars.next();
+                        break;
+                    }
+                }
+            }
+            continue;
+        }
+        if c == '\r' || c == '\n' || c == '\t' {
+            out.push(' ');
+            continue;
+        }
+        if (c as u32) < 0x20 || c == '\x7f' {
+            continue;
+        }
+        out.push(c);
+    }
+    out.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .replace('|', "\\|")
+        .replace('`', "'")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+
 pub fn render_diff_markdown(diff: &ReportDiff) -> String {
     let mut out = String::with_capacity(2048);
     let _ = writeln!(out, "## warmstash/xray · Run Comparison\n");
 
     if diff.provider_mismatch {
-        let bp = diff.base_runner_provider.as_deref().unwrap_or("unknown");
-        let hp = diff.head_runner_provider.as_deref().unwrap_or("unknown");
+        let bp = sanitize_md_plain(diff.base_runner_provider.as_deref().unwrap_or("unknown"));
+        let hp = sanitize_md_plain(diff.head_runner_provider.as_deref().unwrap_or("unknown"));
         let _ = writeln!(
             out,
             "> [!WARNING]\n> **Runner provider mismatch** — base ran on `{bp}`, head ran on `{hp}`.\n"
@@ -181,8 +225,10 @@ pub fn render_diff_markdown(diff: &ReportDiff) -> String {
     }
 
     if diff.sku_mismatch {
-        let b_label = diff.base_sku_key.as_deref().unwrap_or(&diff.base_cpu_model);
-        let h_label = diff.head_sku_key.as_deref().unwrap_or(&diff.head_cpu_model);
+        let b_label =
+            sanitize_md_plain(diff.base_sku_key.as_deref().unwrap_or(&diff.base_cpu_model));
+        let h_label =
+            sanitize_md_plain(diff.head_sku_key.as_deref().unwrap_or(&diff.head_cpu_model));
         let norm_note = match (diff.normalization_ratio, diff.normalized_wall_delta_ms) {
             (Some(r), Some(nd)) => format!(
                 " Reference index ratio `{r:.3}x`; SKU-normalized wall delta: **{}**.",
@@ -209,15 +255,6 @@ pub fn render_diff_markdown(diff: &ReportDiff) -> String {
         fmt_signed_ms(diff.wall_delta_ms),
     );
     if let (Some(nw), Some(nd)) = (diff.normalized_head_wall_ms, diff.normalized_wall_delta_ms) {
-        if diff.provider_mismatch {
-            let bp = diff.base_runner_provider.as_deref().unwrap_or("unknown");
-            let hp = diff.head_runner_provider.as_deref().unwrap_or("unknown");
-            let _ = writeln!(
-            out,
-            "> [!WARNING]\n> **Runner provider mismatch** — base ran on `{bp}`, head ran on `{hp}`.\n"
-        );
-        }
-
         if diff.sku_mismatch {
             let _ = writeln!(
                 out,
@@ -276,7 +313,7 @@ pub fn render_diff_markdown(diff: &ReportDiff) -> String {
             let h_ds = s
                 .head_disk_space_delta_mib
                 .map_or_else(|| "—".to_string(), |v| format!("{v:+} MiB"));
-            let safe_name = s.name.replace('|', "\\|").replace(['\n', '\r'], " ");
+            let safe_name = sanitize_md_plain(&s.name);
             let _ = writeln!(
                 out,
                 "| {safe_name} | `{}` | {b_dur} | {h_dur} | `{}` | `{:+} MiB` | `{b_ds} → {h_ds}` |",
@@ -290,10 +327,10 @@ pub fn render_diff_markdown(diff: &ReportDiff) -> String {
     if !diff.added_findings.is_empty() || !diff.resolved_findings.is_empty() {
         let _ = writeln!(out, "\n### Finding Changes\n");
         for f in &diff.added_findings {
-            let _ = writeln!(out, "- **Added:** {f}");
+            let _ = writeln!(out, "- **Added:** {}", sanitize_md_plain(f));
         }
         for f in &diff.resolved_findings {
-            let _ = writeln!(out, "- **Resolved:** {f}");
+            let _ = writeln!(out, "- **Resolved:** {}", sanitize_md_plain(f));
         }
     }
 

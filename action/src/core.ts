@@ -27,8 +27,15 @@ function toCommandValue(input: unknown): string {
 }
 
 function prepareKeyValueMessage(key: string, value: unknown): string {
-  const delimiter = `ghadelimiter_${crypto.randomBytes(16).toString("hex")}`;
-  return `${key}<<${delimiter}\n${toCommandValue(value)}\n${delimiter}\n`;
+  if (/[\r\n=]|<</.test(key)) {
+    throw new Error(`Invalid key name for workflow file command: "${key}"`);
+  }
+  const convertedValue = toCommandValue(value);
+  let delimiter = `ghadelimiter_${crypto.randomBytes(16).toString("hex")}`;
+  while (convertedValue.includes(delimiter)) {
+    delimiter = `ghadelimiter_${crypto.randomBytes(16).toString("hex")}`;
+  }
+  return `${key}<<${delimiter}\n${convertedValue}\n${delimiter}\n`;
 }
 
 export function getInput(name: string, options?: InputOptions): string {
@@ -41,7 +48,10 @@ export function getInput(name: string, options?: InputOptions): string {
 }
 
 export function info(message: string): void {
-  process.stdout.write(`${message}\n`);
+  const safe = String(message)
+    .replace(/\r?\n/g, " ")
+    .replace(/::/g, ":\u200b:");
+  process.stdout.write(`${safe}\n`);
 }
 
 export function warning(message: string | Error): void {
@@ -111,6 +121,9 @@ export function exportVariable(name: string, value: string): void {
 export function addPath(dir: string): void {
   if (!dir) {
     return;
+  }
+  if (/[\r\n\0]/.test(dir)) {
+    throw new Error("addPath directory contains forbidden control character");
   }
   const sep = process.platform === "win32" ? ";" : ":";
   const cur = process.env["PATH"] ?? "";

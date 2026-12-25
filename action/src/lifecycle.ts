@@ -3,7 +3,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { fetchJobSteps } from "./api";
 import { uploadReportArtifact } from "./artifact";
-import { detectLinuxTarget, locateOrInstallXray } from "./binary";
+import { assertHttpsUrl, detectLinuxTarget, ensureScopedTempDir, locateOrInstallXray } from "./binary";
 import { uploadXrayReport } from "./upload";
 import { loadConfig, resolveOutputPaths, resolveStateDir } from "./config";
 import * as core from "./core";
@@ -64,6 +64,56 @@ function readInitOutputs(stateDir: string): HardwareOutputs | null {
   }
 }
 
+function buildMinimalToolEnv(): Record<string, string> {
+  const allow = new Set([
+    "PATH",
+    "HOME",
+    "TMPDIR",
+    "TEMP",
+    "TMP",
+    "LANG",
+    "LC_ALL",
+    "LC_CTYPE",
+    "GITHUB_WORKSPACE",
+    "RUNNER_TEMP",
+    "RUNNER_OS",
+    "RUNNER_ARCH",
+    "RUNNER_ENVIRONMENT",
+    "ImageOS",
+    "ImageVersion",
+  ]);
+  const out: Record<string, string> = {};
+  for (const [k, v] of Object.entries(process.env)) {
+    if (v !== undefined && (allow.has(k) || k.startsWith("LC_"))) {
+      out[k] = v;
+    }
+  }
+  return out;
+}
+
+function readLinuxProcStartTime(pid: number): string | null {
+  if (!Number.isFinite(pid) || pid <= 0) return null;
+  try {
+    const stat = fs.readFileSync(`/proc/${pid}/stat`, "utf8");
+    const closeIdx = stat.lastIndexOf(")");
+    if (closeIdx === -1) return null;
+    const fields = stat.slice(closeIdx + 2).trim().split(/\s+/);
+    // field 22 in 1-based /proc/<pid>/stat is index 19 after ') '
+    return fields[19] ?? null;
+  } catch {
+    return null;
+  }
+}
+
+function readLinuxProcComm(pid: number): string | null {
+  if (!Number.isFinite(pid) || pid <= 0) return null;
+  try {
+    return fs.readFileSync(`/proc/${pid}/comm`, "utf8").trim();
+  } catch {
+    return null;
+  }
+}
+
 export async function runPre(overrides: LifecycleOverrides = {}): Promise<void> {
   try {
     const config = loadConfig();
@@ -99,8 +149,10 @@ export async function runPre(overrides: LifecycleOverrides = {}): Promise<void> 
     if (workspace) {
       initArgs.push("--workspace", workspace);
     }
+    const toolEnv = buildMinimalToolEnv();
     execFileSync(xrayBin, initArgs, {
       timeout: 2000,
+      env: toolEnv,
       stdio: ["ignore", "pipe", "pipe"],
     });
 
@@ -115,22 +167,52 @@ export async function runPre(overrides: LifecycleOverrides = {}): Promise<void> 
     ];
     const child = spawn(xrayBin, sampleArgs, {
       detached: true,
+      env: {},
       stdio: "ignore",
     });
     const daemonPid = child.pid ?? 0;
+    const daemonStartTime = readLinuxProcStartTime(daemonPid) ?? "";
     child.unref();
 
     core.exportVariable("XRAY_MARKER_FILE", path.join(stateDir, "markers.jsonl"));
     core.exportVariable("XRAY_ANNOTATIONS_FILE", path.join(stateDir, "annotations.jsonl"));
     core.exportVariable("WARMSTASH_XRAY_BIN", xrayBin);
-    if (path.basename(xrayBin) === "xray") {
-      core.addPath(path.dirname(xrayBin));
+    // Only add the private managed xray tool-cache directory to PATH (never workspace target/*).
+    const managedCacheRoot = path.resolve(
+      overrides.toolCacheDir?.trim() ||
+        process.env["RUNNER_TOOL_CACHE"]?.trim() ||
+        ensureScopedTempDir("warmstash-xray-cache"),
+    );
+    const binDir = path.resolve(path.dirname(xrayBin));
+    if (
+      path.basename(xrayBin) === "xray" &&
+      binDir.startsWith(`${managedCacheRoot}${path.sep}`)
+    ) {
+      core.addPath(binDir);
+    }
+
+    const pinnedApiBase = (
+      overrides.apiBaseUrl ||
+      process.env["GITHUB_API_URL"] ||
+      "https://api.github.com"
+    ).replace(/\/+$/, "");
+    let safePinnedApiBase = "";
+    try {
+      safePinnedApiBase = assertHttpsUrl(pinnedApiBase, "GITHUB_API_URL")
+        .toString()
+        .replace(/\/+$/, "");
+    } catch {
+      safePinnedApiBase = "";
     }
 
     core.saveState("xray_mode", "linux");
     core.saveState("xray_bin", xrayBin);
     core.saveState("xray_state_dir", stateDir);
     core.saveState("xray_daemon_pid", String(daemonPid));
+    core.saveState("xray_daemon_start_time", daemonStartTime);
+    if (safePinnedApiBase) {
+      core.saveState("xray_github_api_url", safePinnedApiBase);
+    }
     core.saveState("xray_pre_started_at_ms", String(Date.now()));
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
@@ -175,17 +257,31 @@ function isPidAlive(pid: number): boolean {
   }
 }
 
-async function stopSamplerDaemon(stateDir: string, fallbackPid: number): Promise<void> {
-  let pid = fallbackPid;
-  const pidFile = path.join(stateDir, "sampler.pid");
-  if (fs.existsSync(pidFile)) {
-    const parsed = Number.parseInt(fs.readFileSync(pidFile, "utf8").trim(), 10);
-    if (Number.isFinite(parsed) && parsed > 0) {
-      pid = parsed;
-    }
-  }
+async function stopSamplerDaemon(
+  _stateDir: string,
+  spawnedPid: number,
+  expectedStartTime: string,
+): Promise<void> {
+  // Never trust untrusted sampler.pid on disk; verify spawned PID identity via /proc before signaling.
+  const pid = spawnedPid;
   if (!Number.isFinite(pid) || pid <= 0 || !isPidAlive(pid)) {
     return;
+  }
+  if (process.platform === "linux") {
+    const comm = readLinuxProcComm(pid);
+    if (!comm || comm !== "xray") {
+      core.info(`xray: refusing to signal PID ${pid} (unexpected or unreadable comm="${comm}")`);
+      return;
+    }
+    if (expectedStartTime) {
+      const actualStartTime = readLinuxProcStartTime(pid);
+      if (!actualStartTime || actualStartTime !== expectedStartTime) {
+        core.info(
+          `xray: refusing to signal PID ${pid} (start time mismatch; PID reused)`,
+        );
+        return;
+      }
+    }
   }
   try {
     process.kill(pid, "SIGTERM");
@@ -198,6 +294,17 @@ async function stopSamplerDaemon(stateDir: string, fallbackPid: number): Promise
       return;
     }
     await new Promise((r) => setTimeout(r, 50));
+  }
+  if (process.platform === "linux") {
+    const comm = readLinuxProcComm(pid);
+    const actualStartTime = readLinuxProcStartTime(pid);
+    if (
+      !comm ||
+      comm !== "xray" ||
+      (expectedStartTime && (!actualStartTime || actualStartTime !== expectedStartTime))
+    ) {
+      return;
+    }
   }
   try {
     process.kill(pid, "SIGKILL");
@@ -231,7 +338,10 @@ export async function runPost(overrides: LifecycleOverrides = {}): Promise<void>
     }
 
     const daemonPid = Number.parseInt(core.getState("xray_daemon_pid") || "0", 10);
-    await stopSamplerDaemon(stateDir, daemonPid);
+    const daemonStartTime = core.getState("xray_daemon_start_time") || "";
+    await stopSamplerDaemon(stateDir, daemonPid, daemonStartTime);
+
+    const toolEnv = buildMinimalToolEnv();
 
     // Bounded workspace forensics (fail-open).
     const workspace = process.env["GITHUB_WORKSPACE"]?.trim();
@@ -248,6 +358,7 @@ export async function runPost(overrides: LifecycleOverrides = {}): Promise<void>
     try {
       execFileSync(xrayBin, forensicsArgs, {
         timeout: 500,
+        env: toolEnv,
         stdio: ["ignore", "pipe", "pipe"],
       });
     } catch (err) {
@@ -256,13 +367,21 @@ export async function runPost(overrides: LifecycleOverrides = {}): Promise<void>
       );
     }
 
-    // Optional single-call GitHub Jobs API step-name overlay (fail-open).
+    // Optional single-call GitHub Jobs API step-name overlay (skipped in minimal mode; fail-open).
     let apiStepsPath: string | undefined;
-    if (config.fetchStepNames && config.githubToken) {
+    if (
+      config.telemetryLevel !== "minimal" &&
+      config.fetchStepNames &&
+      config.githubToken
+    ) {
       const preMs = Number.parseInt(
         core.getState("xray_pre_started_at_ms") || "0",
         10,
       );
+      const pinnedApiBase =
+        overrides.apiBaseUrl ||
+        core.getState("xray_github_api_url") ||
+        "https://api.github.com";
       const apiSteps = await fetchJobSteps({
         token: config.githubToken,
         repository: process.env["GITHUB_REPOSITORY"] || "",
@@ -270,13 +389,16 @@ export async function runPost(overrides: LifecycleOverrides = {}): Promise<void>
         runAttempt: process.env["GITHUB_RUN_ATTEMPT"] || undefined,
         runnerName: process.env["RUNNER_NAME"] || undefined,
         preStartedAtMs: preMs > 0 ? preMs : undefined,
-        apiBaseUrl: overrides.apiBaseUrl,
+        apiBaseUrl: pinnedApiBase,
         timeoutMs: overrides.apiTimeoutMs ?? 3000,
         fetchImpl: overrides.fetchImpl,
       });
       if (apiSteps) {
         apiStepsPath = path.join(stateDir, "api-steps.json");
-        fs.writeFileSync(apiStepsPath, JSON.stringify(apiSteps), "utf8");
+        fs.writeFileSync(apiStepsPath, JSON.stringify(apiSteps), {
+          encoding: "utf8",
+          mode: 0o600,
+        });
       }
     }
 
@@ -305,6 +427,7 @@ export async function runPost(overrides: LifecycleOverrides = {}): Promise<void>
 
     const stdout = execFileSync(xrayBin, reportArgs, {
       timeout: 2500,
+      env: toolEnv,
       encoding: "utf8",
       stdio: ["ignore", "pipe", "pipe"],
     });

@@ -1520,3 +1520,29 @@ fn runner_provider_detection_and_provider_mismatch_diff() {
     let diff_md = render_diff_markdown(&diff);
     assert!(diff_md.contains("Runner provider mismatch"));
 }
+
+#[test]
+fn markdown_truncation_respects_utf8_boundaries_and_redacts_markers() {
+    let mut rep = empty_report(4, 16_000);
+    rep.run_context.job_duration_ms = 60_000;
+    // Populate > 256 KiB of multi-byte UTF-8 characters so truncate lands mid-codepoint if naive.
+    let multibyte = "› — · ▁▂▃▄▅▆▇█ ".repeat(2000);
+    for i in 0..8 {
+        rep.findings.push(xray_protocol::Finding {
+            id: format!("TEST-{i}"),
+            severity: FindingSeverity::Info,
+            title: format!("Multi-byte finding {i}"),
+            summary: multibyte.clone(),
+            recommendation: multibyte.clone(),
+            evidence: serde_json::Map::new(),
+        });
+    }
+    let md = render_markdown_summary(&rep, Some("Title <script>alert(1)</script>"));
+    assert!(md.contains("Report truncated"));
+    assert!(!md.contains("<script>"));
+
+    let markers = parse_markers_text("1000\tbuild ghp_1234567890abcdef\n");
+    assert_eq!(markers.len(), 1);
+    assert!(!markers[0].name.contains("ghp_"));
+    assert!(markers[0].name.contains("[REDACTED]"));
+}

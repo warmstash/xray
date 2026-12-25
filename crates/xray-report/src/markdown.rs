@@ -27,7 +27,7 @@ const SPARK_CHARS: &[char] = &['▁', '▂', '▃', '▄', '▅', '▆', '▇', 
 pub fn render_markdown_summary(report: &XrayReport, title: Option<&str>) -> String {
     let mut out = String::with_capacity(8192);
     let heading = title
-        .map(sanitize_plain)
+        .map(escape_table_cell)
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "warmstash/xray · Job Flight Recorder".to_string());
 
@@ -69,7 +69,7 @@ pub fn render_markdown_summary(report: &XrayReport, title: Option<&str>) -> Stri
             escape_code(&autopsy.likely_cause),
             escape_code(&autopsy.primary_failed_step),
             autopsy.primary_failed_duration_ms as f64 / 1000.0,
-            sanitize_plain(&autopsy.diagnosis),
+            escape_prose(&autopsy.diagnosis),
         );
     }
 
@@ -91,8 +91,8 @@ pub fn render_markdown_summary(report: &XrayReport, title: Option<&str>) -> Stri
                 "> [!{alert}]\n> **{} · {}** — {} {}\n",
                 escape_table_cell(&f.id),
                 escape_table_cell(&f.title),
-                sanitize_plain(&f.summary),
-                sanitize_plain(&f.recommendation),
+                escape_prose(&f.summary),
+                escape_prose(&f.recommendation),
             );
         }
     }
@@ -179,7 +179,11 @@ pub fn render_markdown_summary(report: &XrayReport, title: Option<&str>) -> Stri
     }
 
     if out.len() > MAX_SUMMARY_BYTES {
-        out.truncate(MAX_SUMMARY_BYTES.saturating_sub(64));
+        let mut cut = MAX_SUMMARY_BYTES.saturating_sub(64);
+        while cut > 0 && !out.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        out.truncate(cut);
         let _ = writeln!(out, "\n\n_(Report truncated to fit 256 KiB summary cap.)_");
     }
 
@@ -194,7 +198,11 @@ fn render_hardware_and_gauges(out: &mut String, report: &XrayReport, kpi: &KpiSu
             .map(|s| s.class_label)
             .or(report.hardware.cpu_sku_tier.as_deref())
             .unwrap_or("unknown");
-        format!(" (`{sku_key}`, **{tier}**)")
+        format!(
+            " (`{}`, **{}**)",
+            escape_code(sku_key),
+            escape_table_cell(tier)
+        )
     } else {
         String::new()
     };
@@ -1544,6 +1552,18 @@ fn sanitize_plain(raw: &str) -> String {
                         break;
                     }
                 }
+            } else if chars.peek() == Some(&']') {
+                // OSC escape sequence terminated by BEL (\x07) or ST (\x1b\\).
+                let _ = chars.next();
+                while let Some(esc) = chars.next() {
+                    if esc == '\x07' {
+                        break;
+                    }
+                    if esc == '\x1b' && chars.peek() == Some(&'\\') {
+                        let _ = chars.next();
+                        break;
+                    }
+                }
             }
             continue;
         }
@@ -1559,8 +1579,18 @@ fn sanitize_plain(raw: &str) -> String {
     out.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+fn escape_prose(raw: &str) -> String {
+    sanitize_plain(raw)
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+
 fn escape_code(raw: &str) -> String {
-    sanitize_plain(raw).replace('`', "'").replace('|', "\\|")
+    sanitize_plain(raw)
+        .replace('`', "'")
+        .replace('|', "\\|")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
 }
 
 fn escape_table_cell(raw: &str) -> String {

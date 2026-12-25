@@ -1,5 +1,6 @@
 import { execFileSync } from "node:child_process";
 import * as fs from "node:fs";
+import { assertHttpsUrl } from "./binary";
 import * as core from "./core";
 
 export interface UploadReportOptions {
@@ -22,7 +23,7 @@ async function mintOidcToken(
   if (!reqUrl || !reqToken) {
     return null;
   }
-  const url = new URL(reqUrl);
+  const url = assertHttpsUrl(reqUrl, "ACTIONS_ID_TOKEN_REQUEST_URL", env);
   url.searchParams.set("audience", audience);
   const resp = await fetchImpl(url.toString(), {
     method: "GET",
@@ -36,9 +37,14 @@ async function mintOidcToken(
     return null;
   }
   const body = (await resp.json()) as { value?: string };
-  return typeof body.value === "string" && body.value.trim().length > 0
-    ? body.value.trim()
-    : null;
+  const minted =
+    typeof body.value === "string" && body.value.trim().length > 0
+      ? body.value.trim()
+      : null;
+  if (minted) {
+    core.setSecret(minted);
+  }
+  return minted;
 }
 
 function tryCompressZstd(raw: Buffer): Buffer | null {
@@ -61,8 +67,19 @@ export async function uploadXrayReport(
   const env = opts.env ?? process.env;
   const fetchImpl = opts.fetchImpl ?? fetch;
   const timeoutMs = opts.timeoutMs ?? 5000;
-  const baseUrl = opts.serverUrl.trim().replace(/\/+$/, "");
-  if (!baseUrl || !fs.existsSync(opts.reportJsonPath)) {
+  const rawBase = opts.serverUrl.trim().replace(/\/+$/, "");
+  if (!rawBase || !fs.existsSync(opts.reportJsonPath)) {
+    return false;
+  }
+  let baseUrl: string;
+  try {
+    baseUrl = assertHttpsUrl(rawBase, "server-url", env)
+      .toString()
+      .replace(/\/+$/, "");
+  } catch (err) {
+    core.info(
+      `xray: cloud upload skipped (${err instanceof Error ? err.message : String(err)})`,
+    );
     return false;
   }
   try {

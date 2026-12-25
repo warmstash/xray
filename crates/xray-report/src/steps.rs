@@ -142,7 +142,7 @@ fn align_api_with_windows(
             let (s_ms, e_ms) = rel_bounds.unwrap_or((0, 0));
             synthetic_rows.push(AlignedStep {
                 api_step_number: Some(rec.number),
-                name: rec.name.clone(),
+                name: crate::redact_embedded_secrets(&rec.name),
                 name_source: StepNameSource::GithubApi,
                 action_slug: None,
                 conclusion: rec.conclusion.clone(),
@@ -217,7 +217,7 @@ fn align_api_with_windows(
             let (s_ms, e_ms) = bounds.unwrap_or((0, 0));
             out.push(AlignedStep {
                 api_step_number: Some(rec.number),
-                name: rec.name.clone(),
+                name: crate::redact_embedded_secrets(&rec.name),
                 name_source: StepNameSource::GithubApi,
                 action_slug: None,
                 conclusion: rec.conclusion.clone(),

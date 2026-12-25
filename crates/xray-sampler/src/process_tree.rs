@@ -616,6 +616,8 @@ fn sanitize_comm(comm: &str) -> String {
         .collect();
     if filtered.is_empty() {
         "proc".to_string()
+    } else if crate::redactor::looks_like_secret_name(&filtered) {
+        "[REDACTED]".to_string()
     } else {
         filtered
     }

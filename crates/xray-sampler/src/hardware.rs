@@ -52,22 +52,70 @@ pub fn sys_page_size() -> u64 {
     }
 }
 
-/// Writes `value` as compact JSON atomically (write sibling temp file + `rename`).
-pub fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<(), SamplerError> {
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent).map_err(|source| SamplerError::Io {
-                path: parent.to_path_buf(),
+/// Ensures `dir` exists as a non-symlink directory owned by the current effective UID with mode `0o700`.
+pub fn ensure_private_state_dir(dir: &Path) -> Result<(), SamplerError> {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+    // SAFETY: `geteuid()` is always safe on Unix.
+    let euid = unsafe { libc::geteuid() };
+    if let Ok(meta) = fs::symlink_metadata(dir) {
+        if meta.file_type().is_symlink() || !meta.is_dir() || meta.uid() != euid {
+            return Err(SamplerError::Io {
+                path: dir.to_path_buf(),
+                source: std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "refusing symlink, non-directory, or foreign-owned state directory",
+                ),
+            });
+        }
+    } else {
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(dir)
+            .map_err(|source| SamplerError::Io {
+                path: dir.to_path_buf(),
                 source,
             })?;
+    }
+    fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).map_err(|source| SamplerError::Io {
+        path: dir.to_path_buf(),
+        source,
+    })
+}
+
+/// Atomically writes `bytes` using a randomly named `0o600` temp file opened with `O_CREAT|O_EXCL|O_NOFOLLOW`.
+pub fn write_bytes_atomic_private(path: &Path, bytes: &[u8]) -> Result<(), SamplerError> {
+    use std::io::{Read, Write};
+    use std::os::unix::fs::OpenOptionsExt;
+
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            ensure_private_state_dir(parent)?;
         }
     }
-    let bytes = serde_json::to_vec(value)?;
-    let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
-    fs::write(&tmp, bytes).map_err(|source| SamplerError::Io {
-        path: tmp.clone(),
-        source,
-    })?;
+    let mut rand_bytes = [0u8; 8];
+    let _ = fs::File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut rand_bytes));
+    let mut suffix = String::with_capacity(16);
+    for b in rand_bytes {
+        use std::fmt::Write as _;
+        let _ = write!(&mut suffix, "{b:02x}");
+    }
+    let tmp = path.with_extension(format!("tmp.{}.{suffix}", std::process::id()));
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(&tmp)
+        .map_err(|source| SamplerError::Io {
+            path: tmp.clone(),
+            source,
+        })?;
+    if let Err(source) = file.write_all(bytes) {
+        let _ = fs::remove_file(&tmp);
+        return Err(SamplerError::Io { path: tmp, source });
+    }
+    drop(file);
     fs::rename(&tmp, path).map_err(|source| {
         let _ = fs::remove_file(&tmp);
         SamplerError::Io {
@@ -75,6 +123,12 @@ pub fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<(), Sam
             source,
         }
     })
+}
+
+/// Writes `value` as compact JSON atomically (write private random temp file + `rename`).
+pub fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<(), SamplerError> {
+    let bytes = serde_json::to_vec(value)?;
+    write_bytes_atomic_private(path, &bytes)
 }
 
 /// Loads `InitState` from `<state_dir>/init.json`.

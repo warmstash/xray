@@ -2,6 +2,7 @@ import * as crypto from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import * as zlib from "node:zlib";
+import { assertHttpsUrl } from "./binary";
 import * as core from "./core";
 
 export interface ZipEntryInput {
@@ -236,7 +237,7 @@ export async function uploadReportArtifact(
     return null;
   }
 
-  const origin = new URL(resultsUrl).origin;
+  const origin = assertHttpsUrl(resultsUrl, "ACTIONS_RESULTS_URL").origin;
   const backendIds = extractBackendIds(runtimeToken);
   const zipBuf = buildZipBuffer(entries);
   const sha256 = crypto.createHash("sha256").update(zipBuf).digest("hex");
@@ -286,6 +287,7 @@ export async function uploadReportArtifact(
   if (!createJson.ok || !signedUploadUrl) {
     throw new Error("CreateArtifact response missing ok or signed_upload_url");
   }
+  assertHttpsUrl(signedUploadUrl, "signedUploadUrl");
   maskSasSignature(signedUploadUrl);
 
   const uploadRes = await fetchWithRetry(

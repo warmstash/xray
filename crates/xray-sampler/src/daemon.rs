@@ -13,8 +13,9 @@ use xray_protocol::{
 };
 
 use crate::hardware::{
-    is_allowed_whole_block_dev, read_allowed_whole_block_devs, read_stacked_dm_devs,
-    stat_mount_space, utc_now_ms, write_json_atomic,
+    ensure_private_state_dir, is_allowed_whole_block_dev, read_allowed_whole_block_devs,
+    read_stacked_dm_devs, stat_mount_space, utc_now_ms, write_bytes_atomic_private,
+    write_json_atomic,
 };
 use crate::proc_parsers::{
     compute_cpu_delta, compute_disk_delta_with_stacked, compute_net_delta, compute_psi_pct,
@@ -80,20 +81,26 @@ pub fn run_sampler_daemon(config: &DaemonConfig) -> Result<SamplerRunOutput, Sam
     install_signal_handlers()?;
     STOP_REQUESTED.store(false, Ordering::SeqCst);
 
-    fs::create_dir_all(&config.state_dir).map_err(|source| SamplerError::Io {
-        path: config.state_dir.clone(),
-        source,
-    })?;
+    ensure_private_state_dir(&config.state_dir)?;
 
     let pid_path = config.state_dir.join("sampler.pid");
     write_pid_file_atomic(&pid_path, std::process::id())?;
     let _pid_guard = PidFileGuard(pid_path);
 
     let samples_path = config.state_dir.join("samples.jsonl");
-    let samples_file = File::create(&samples_path).map_err(|source| SamplerError::Io {
-        path: samples_path.clone(),
-        source,
-    })?;
+    let samples_file = {
+        use std::os::unix::fs::OpenOptionsExt;
+        fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(&samples_path)
+            .map_err(|source| SamplerError::Io {
+                path: samples_path.clone(),
+                source,
+            })?
+    };
     let mut writer = BufWriter::new(samples_file);
 
     let sample_interval = Duration::from_millis(config.sample_interval_ms.clamp(250, 5_000));
@@ -533,18 +540,8 @@ fn write_sample_line(writer: &mut BufWriter<File>, sample: &Sample1Hz) -> Result
 }
 
 fn write_pid_file_atomic(path: &Path, pid: u32) -> Result<(), SamplerError> {
-    let tmp = path.with_extension(format!("tmp.{pid}"));
-    fs::write(&tmp, format!("{pid}\n")).map_err(|source| SamplerError::Io {
-        path: tmp.clone(),
-        source,
-    })?;
-    fs::rename(&tmp, path).map_err(|source| {
-        let _ = fs::remove_file(&tmp);
-        SamplerError::Io {
-            path: path.to_path_buf(),
-            source,
-        }
-    })
+    let text = format!("{pid}\n");
+    write_bytes_atomic_private(path, text.as_bytes())
 }
 
 fn interruptible_sleep(dur: Duration) {

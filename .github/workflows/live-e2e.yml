@@ -90,7 +90,7 @@ jobs:
 
       - name: WarmStash X-Ray
         id: xray
-        uses: warmstash/xray@v1 # zizmor: ignore[unpinned-uses]
+        uses: ./ # zizmor: ignore[self-repository]
         with:
           report-path: ${{ runner.temp }}/dogfood-xray/
           artifact-name: dogfood-xray-${{ matrix.os }}
@@ -99,12 +99,13 @@ jobs:
       - name: Synthetic multi-stage workload
         shell: bash
         env:
+          RUNNER_OS_LABEL: ${{ matrix.os }}
           XRAY_CPU_MODEL: ${{ steps.xray.outputs.cpu-model }}
           XRAY_CPU_CORES: ${{ steps.xray.outputs.cpu-cores }}
         run: |
           set -euo pipefail
           if command -v xray >/dev/null 2>&1; then
-            xray annotate dogfood=true "runner_os=${{ matrix.os }}" || true
+            xray annotate dogfood=true "runner_os=${RUNNER_OS_LABEL}" || true
             xray mark "dogfood-cpu" || true
           fi
           PY=$(command -v python3 || command -v python || true)

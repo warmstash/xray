@@ -100,38 +100,90 @@ pub fn parse_annotations_text(text: &str) -> BTreeMap<String, String> {
 }
 
 fn sanitize_annotation_field(raw: &str, max_chars: usize) -> String {
-    raw.trim()
+    let cleaned: String = raw
+        .trim()
         .chars()
         .filter(|c| !c.is_control())
         .take(max_chars)
         .collect::<String>()
         .trim()
-        .to_string()
+        .to_string();
+    redact_embedded_secrets(&cleaned)
 }
+
+/// Redacts common credential/token patterns in free-form step names, markers, and annotations.
+pub(crate) fn redact_embedded_secrets(input: &str) -> String {
+    const PREFIXES: &[&str] = &[
+        "ghp_",
+        "gho_",
+        "ghs_",
+        "ghu_",
+        "github_pat_",
+        "glpat-",
+        "glc_",
+        "akia",
+        "asia",
+        "aiza",
+        "npm_",
+        "pypi-",
+        "whsec_",
+        "sk-",
+        "xox",
+        "eyj",
+    ];
+    let mut out = String::with_capacity(input.len());
+    let mut prev_bearer = false;
+    for (idx, chunk) in input.split_whitespace().enumerate() {
+        if idx > 0 {
+            out.push(' ');
+        }
+        let lower = chunk.to_ascii_lowercase();
+        let trimmed_tok = chunk
+            .trim_matches(|c: char| matches!(c, '"' | '\'' | ',' | ';' | ')' | '(' | ']' | '['));
+        let tok_lower = trimmed_tok.to_ascii_lowercase();
+        let is_secret = prev_bearer
+            || PREFIXES.iter().any(|p| tok_lower.contains(p))
+            || (tok_lower.starts_with("basic ") && chunk.len() > 16);
+        prev_bearer = lower == "bearer";
+        if is_secret {
+            out.push_str("[REDACTED]");
+        } else {
+            out.push_str(chunk);
+        }
+    }
+    out
+}
+
+const MAX_STAGE_MARKERS: usize = 256;
+const MAX_STAGE_MARKER_CHARS: usize = 128;
 
 /// Parses optional `markers.jsonl` (either JSONL `{"ts_ms":...,"name":"..."}` or `<ts_ms>\t<name>`).
 #[must_use]
 pub fn parse_markers_text(text: &str) -> Vec<StageMarker> {
     let mut out = Vec::new();
     for line in text.lines() {
+        if out.len() >= MAX_STAGE_MARKERS {
+            break;
+        }
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
         }
         if let Ok(m) = serde_json::from_str::<StageMarker>(trimmed) {
-            if !m.name.trim().is_empty() {
-                out.push(m);
+            let label = sanitize_annotation_field(&m.name, MAX_STAGE_MARKER_CHARS);
+            if !label.is_empty() {
+                out.push(StageMarker {
+                    ts_ms: m.ts_ms,
+                    name: label,
+                });
             }
             continue;
         }
         if let Some((ts_s, name)) = trimmed.split_once('\t') {
             if let Ok(ts_ms) = ts_s.trim().parse::<u64>() {
-                let label = name.trim();
+                let label = sanitize_annotation_field(name, MAX_STAGE_MARKER_CHARS);
                 if !label.is_empty() {
-                    out.push(StageMarker {
-                        ts_ms,
-                        name: label.to_string(),
-                    });
+                    out.push(StageMarker { ts_ms, name: label });
                 }
             }
         }

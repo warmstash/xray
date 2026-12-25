@@ -251,15 +251,22 @@ export function runFallbackPost(stateDir: string, config: ActionConfig): string[
     },
   };
 
-  const title = config.summaryTitle || "warmstash/xray · Job Flight Recorder";
+  const escapeMdPlain = (raw: string): string =>
+    raw
+      .replace(/[\r\n\t]/g, " ")
+      .replace(/`/g, "'")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .trim();
+  const title = escapeMdPlain(config.summaryTitle || "warmstash/xray · Job Flight Recorder");
   const durSecs = (durationMs / 1000).toFixed(1);
   const ramGib = (init.memTotalMib / 1024).toFixed(1);
   const md = [
     `## ${title}`,
     "",
-    `- **Platform:** \`${init.osFamily}\` (\`${init.arch}\`) · **Duration:** \`${durSecs}s\``,
-    `- **CPU:** \`${init.cpuModel}\` · \`${init.cpuCores}\` vCPU · **RAM:** \`${ramGib} GiB\``,
-    `- **Kernel/OS Release:** \`${init.kernelRelease}\``,
+    `- **Platform:** \`${escapeMdPlain(init.osFamily)}\` (\`${escapeMdPlain(init.arch)}\`) · **Duration:** \`${durSecs}s\``,
+    `- **CPU:** \`${escapeMdPlain(init.cpuModel)}\` · \`${init.cpuCores}\` vCPU · **RAM:** \`${ramGib} GiB\``,
+    `- **Kernel/OS Release:** \`${escapeMdPlain(init.kernelRelease)}\``,
     "",
     "> [!NOTE]",
     "> 1 Hz `/proc`, PSI, disk, network, and process-tree profiling are Linux-only in `warmstash/xray` v1. This matrix runner emitted a basic hardware and duration card without failing the job.",
