@@ -2,7 +2,7 @@
 
 Zero-backend, fail-open, job-local GitHub Actions flight recorder and report generator.
 
-Dedicated repository under `warmstash` — see the formal design specification at `../docs/specs/xray-v1.md`.
+See [warmstash.com](https://warmstash.com) for full documentation, benchmarks, and cloud analytics.
 
 ## Usage
 

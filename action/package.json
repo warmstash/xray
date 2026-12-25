@@ -1,6 +1,6 @@
 {
   "name": "warmstash-xray-action",
-  "version": "0.4.1",
+  "version": "1.0.0",
   "description": "Zero-backend, fail-open job-local GitHub Actions flight recorder Action wrapper",
   "private": true,
   "scripts": {

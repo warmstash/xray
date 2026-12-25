@@ -47,6 +47,7 @@ jobs:
       major_tag: ${{ steps.plan.outputs.major_tag }}
       extra_major_tag: ${{ steps.plan.outputs.extra_major_tag }}
       is_prerelease: ${{ steps.plan.outputs.is_prerelease }}
+      is_major_release: ${{ steps.plan.outputs.is_major_release }}
       create_tag: ${{ steps.plan.outputs.create_tag }}
     steps:
       - name: Checkout repository
@@ -75,6 +76,7 @@ jobs:
               echo "major_tag="
               echo "extra_major_tag="
               echo "is_prerelease=false"
+              echo "is_major_release=false"
               echo "create_tag=false"
             } >> "$GITHUB_OUTPUT"
             {
@@ -198,6 +200,10 @@ jobs:
           fi
 
           VERSION="${TAG#v}"
+          IS_MAJOR_RELEASE="false"
+          if [[ "$IS_PRERELEASE" == "false" && "$TAG" =~ ^v[1-9][0-9]*\.0\.0$ ]]; then
+            IS_MAJOR_RELEASE="true"
+          fi
           {
             echo "should_release=true"
             echo "tag=${TAG}"
@@ -205,6 +211,7 @@ jobs:
             echo "major_tag=${MAJOR_TAG}"
             echo "extra_major_tag=${EXTRA_MAJOR_TAG}"
             echo "is_prerelease=${IS_PRERELEASE}"
+            echo "is_major_release=${IS_MAJOR_RELEASE}"
             echo "create_tag=${CREATE_TAG}"
           } >> "$GITHUB_OUTPUT"
 
@@ -218,6 +225,7 @@ jobs:
               echo "- **Additional moving tag:** \`${EXTRA_MAJOR_TAG}\`"
             fi
             echo "- **Prerelease:** \`${IS_PRERELEASE}\`"
+            echo "- **Major Marketplace release:** \`${IS_MAJOR_RELEASE}\`"
           } >> "$GITHUB_STEP_SUMMARY"
 
   verify:
@@ -417,6 +425,7 @@ jobs:
           MAJOR_TAG: ${{ needs.plan.outputs.major_tag }}
           EXTRA_MAJOR_TAG: ${{ needs.plan.outputs.extra_major_tag }}
           IS_PRERELEASE: ${{ needs.plan.outputs.is_prerelease }}
+          IS_MAJOR_RELEASE: ${{ needs.plan.outputs.is_major_release }}
         run: |
           set -euo pipefail
           TARGET_SHA="$(git rev-parse HEAD)"
@@ -447,9 +456,65 @@ jobs:
             echo "- **Prerelease:** \`${IS_PRERELEASE}\`"
             echo "- **Commit:** \`${TARGET_SHA}\`"
             echo "- **Release:** https://github.com/${GH_REPO}/releases/tag/${TAG}"
+            if [[ "$IS_MAJOR_RELEASE" == "true" ]]; then
+              echo "- **GitHub Marketplace edit:** https://github.com/${GH_REPO}/releases/edit/${TAG}"
+            fi
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Attest build provenance
         uses: actions/attest-build-provenance@96278af6caaf10aea03fd8d33a09a777ca52d62f # v3.2.0
         with:
           subject-path: release-assets/*
+
+  marketplace-reminder:
+    name: Notify GitHub Marketplace Publish
+    needs: [plan, publish]
+    if: needs.plan.outputs.should_release == 'true' && needs.plan.outputs.is_major_release == 'true'
+    runs-on: ubuntu-24.04
+    permissions:
+      issues: write
+    timeout-minutes: 5
+    steps:
+      - name: Open or update GitHub Marketplace publish issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.plan.outputs.tag }}
+          MAJOR_TAG: ${{ needs.plan.outputs.major_tag }}
+        run: |
+          set -euo pipefail
+          EDIT_URL="https://github.com/${GH_REPO}/releases/edit/${TAG}"
+          RELEASE_URL="https://github.com/${GH_REPO}/releases/tag/${TAG}"
+          MARKETPLACE_URL="https://github.com/marketplace/actions/warmstash-x-ray"
+          ISSUE_TITLE="Publish ${GH_REPO} ${TAG} to GitHub Marketplace"
+
+          BODY_FILE="$RUNNER_TEMP/marketplace-issue.md"
+          cat <<EOF > "$BODY_FILE"
+          Major release **\`${TAG}\`** of \`${GH_REPO}\` has been published on GitHub Releases (moving tag: \`${MAJOR_TAG:-none}\`).
+
+          GitHub does not expose a REST/GraphQL API or \`gh\` CLI flag to toggle **"Publish this Action to the GitHub Marketplace"**, so a maintainer must confirm it in the web UI:
+
+          ### Action required
+          - [ ] Open the release edit page: ${EDIT_URL}
+          - [ ] Check **"Publish this Action to the GitHub Marketplace"** *(for first-time listing, accept the GitHub Marketplace Developer Agreement if prompted and pick categories, e.g. Monitoring + Continuous integration)*
+          - [ ] Click **Update release**
+          - [ ] Verify the listing at ${MARKETPLACE_URL} and close this issue
+
+          **Release:** ${RELEASE_URL}
+          EOF
+
+          EXISTING_ISSUE="$(gh issue list --repo "$GH_REPO" --state open --limit 100 --json number,title | jq -r --arg title "$ISSUE_TITLE" '[.[] | select(.title == $title)][0].number // empty')"
+          if [[ -n "$EXISTING_ISSUE" ]]; then
+            gh issue comment "$EXISTING_ISSUE" --repo "$GH_REPO" --body "Release workflow re-ran for \`${TAG}\`. Edit link: ${EDIT_URL}"
+            ISSUE_URL="https://github.com/${GH_REPO}/issues/${EXISTING_ISSUE}"
+          else
+            ISSUE_URL="$(gh issue create --repo "$GH_REPO" --title "$ISSUE_TITLE" --body-file "$BODY_FILE")"
+          fi
+
+          {
+            echo "### GitHub Marketplace action required (\`${TAG}\`)"
+            echo ""
+            echo "- **Edit release & check Marketplace box:** ${EDIT_URL}"
+            echo "- **Tracking issue:** ${ISSUE_URL}"
+            echo "- **Marketplace listing:** ${MARKETPLACE_URL}"
+          } >> "$GITHUB_STEP_SUMMARY"

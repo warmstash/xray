@@ -161,7 +161,7 @@ export function runFallbackPost(stateDir: string, config: ActionConfig): string[
 
   const report = {
     schema_version: "1.0",
-    xray_version: "0.1.0",
+    xray_version: "1.0.0",
     telemetry_level: config.telemetryLevel,
     run_context: {
       repository: process.env["GITHUB_REPOSITORY"] || null,
