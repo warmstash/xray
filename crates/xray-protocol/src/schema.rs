@@ -5,15 +5,185 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-/// Telemetry collection privacy level.
+/// Telemetry collection preset level.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TelemetryLevel {
-    /// Full hardware, 1 Hz `/proc`, allowlist-redacted spans, and workspace forensics.
+    /// Hardware, storage, cgroup, and aggregate 1 Hz metrics only (zero cmdlines, workspace reads, API, or IMDS).
+    Minimal,
+    /// System metrics plus machine placement and GitHub run/step context (no 4 Hz process scan or workspace scan).
+    Lite,
+    /// Full hardware, 1 Hz `/proc`, placement, GitHub context, redacted spans, network health, and workspace forensics.
     #[default]
     Standard,
-    /// Hardware, storage, and aggregate 1 Hz metrics only (zero `cmdline` or workspace reads).
-    Minimal,
+    /// Standard preset plus ecosystem build-tool traces (`ccache`, `sccache`, Turbo, Cargo timings, WarmStash handoff).
+    Deep,
+}
+
+/// Orthogonal collector group toggled via presets or `--collect` overrides.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CollectorGroup {
+    System,
+    Placement,
+    Github,
+    Processes,
+    Network,
+    Workspace,
+    Tools,
+}
+
+impl CollectorGroup {
+    /// Canonical lowercase identifier string.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::System => "system",
+            Self::Placement => "placement",
+            Self::Github => "github",
+            Self::Processes => "processes",
+            Self::Network => "network",
+            Self::Workspace => "workspace",
+            Self::Tools => "tools",
+        }
+    }
+
+    /// Parses a collector group token (case-insensitive, `-` and `_` equivalent).
+    #[must_use]
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().replace('-', "_").as_str() {
+            "system" => Some(Self::System),
+            "placement" => Some(Self::Placement),
+            "github" => Some(Self::Github),
+            "processes" => Some(Self::Processes),
+            "network" => Some(Self::Network),
+            "workspace" => Some(Self::Workspace),
+            "tools" => Some(Self::Tools),
+            _ => None,
+        }
+    }
+}
+
+/// Returns the canonical ordered group list for a `TelemetryLevel` preset.
+#[must_use]
+pub fn preset_groups(level: TelemetryLevel) -> Vec<CollectorGroup> {
+    match level {
+        TelemetryLevel::Minimal => vec![CollectorGroup::System],
+        TelemetryLevel::Lite => vec![
+            CollectorGroup::System,
+            CollectorGroup::Placement,
+            CollectorGroup::Github,
+        ],
+        TelemetryLevel::Standard => vec![
+            CollectorGroup::System,
+            CollectorGroup::Placement,
+            CollectorGroup::Github,
+            CollectorGroup::Processes,
+            CollectorGroup::Network,
+            CollectorGroup::Workspace,
+        ],
+        TelemetryLevel::Deep => vec![
+            CollectorGroup::System,
+            CollectorGroup::Placement,
+            CollectorGroup::Github,
+            CollectorGroup::Processes,
+            CollectorGroup::Network,
+            CollectorGroup::Workspace,
+            CollectorGroup::Tools,
+        ],
+    }
+}
+
+/// Resolves effective collector groups from a preset and optional `--collect` spec.
+///
+/// Accepts either all delta tokens (`+tools,-workspace`) applied onto `preset`, or all bare
+/// group names (`system,placement,github`). Rejects mixed delta + bare tokens and unknown names.
+/// Always retains `CollectorGroup::System`.
+pub fn resolve_collector_groups(
+    preset: TelemetryLevel,
+    collect_spec: Option<&str>,
+) -> Result<Vec<CollectorGroup>, String> {
+    let Some(raw) = collect_spec.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(preset_groups(preset));
+    };
+    let tokens: Vec<&str> = raw
+        .split(|c: char| c == ',' || c.is_whitespace())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    if tokens.is_empty() {
+        return Ok(preset_groups(preset));
+    }
+
+    let mut has_delta = false;
+    let mut has_bare = false;
+    for tok in &tokens {
+        if tok.starts_with('+') || tok.starts_with('-') {
+            has_delta = true;
+        } else {
+            has_bare = true;
+        }
+    }
+    if has_delta && has_bare {
+        return Err(
+            "cannot mix delta tokens (+/-) with explicit group names in collect spec".to_string(),
+        );
+    }
+
+    let mut groups: Vec<CollectorGroup> = if has_delta {
+        preset_groups(preset)
+    } else {
+        vec![CollectorGroup::System]
+    };
+
+    for tok in tokens {
+        if has_delta {
+            let (adding, name) = if let Some(n) = tok.strip_prefix('+') {
+                (true, n)
+            } else {
+                (false, tok.strip_prefix('-').unwrap_or(tok))
+            };
+            let group = CollectorGroup::parse(name)
+                .ok_or_else(|| format!("unknown collector group '{name}'"))?;
+            if adding {
+                if !groups.contains(&group) {
+                    groups.push(group);
+                }
+            } else if group != CollectorGroup::System {
+                groups.retain(|g| *g != group);
+            }
+        } else {
+            let group = CollectorGroup::parse(tok)
+                .ok_or_else(|| format!("unknown collector group '{tok}'"))?;
+            if !groups.contains(&group) {
+                groups.push(group);
+            }
+        }
+    }
+
+    if !groups.contains(&CollectorGroup::System) {
+        groups.push(CollectorGroup::System);
+    }
+    groups.sort();
+    groups.dedup();
+    Ok(groups)
+}
+
+/// Returns `true` when `target` is enabled in `groups`.
+#[must_use]
+pub fn has_group(groups: &[CollectorGroup], target: CollectorGroup) -> bool {
+    groups.contains(&target)
+}
+
+/// Returns effective collector groups for a report, falling back to `preset_groups(telemetry_level)`
+/// for legacy reports without explicit `telemetry_groups`.
+#[must_use]
+pub fn effective_groups(report: &XrayReport) -> Vec<CollectorGroup> {
+    if report.telemetry_groups.is_empty() {
+        preset_groups(report.telemetry_level)
+    } else {
+        report.telemetry_groups.clone()
+    }
 }
 
 /// Origin of step boundaries and labels.
@@ -98,8 +268,14 @@ pub struct XrayReport {
     pub xray_version: String,
     #[serde(default)]
     pub telemetry_level: TelemetryLevel,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub telemetry_groups: Vec<CollectorGroup>,
     pub run_context: RunContext,
     pub hardware: HardwareFingerprint,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub placement: Option<MachinePlacement>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cgroup: Option<CgroupLimits>,
     pub storage: StorageTopology,
     #[serde(default)]
     pub samples: Vec<Sample1Hz>,
@@ -114,6 +290,12 @@ pub struct XrayReport {
     #[serde(default)]
     pub tool_rollups: Vec<ToolRollup>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub linker_summary: Option<LinkerSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network_health: Option<NetworkHealthSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_traces: Option<ToolTraces>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failure_autopsy: Option<FailureAutopsy>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub disk_devices: Vec<DiskDevSummary>,
@@ -127,7 +309,7 @@ pub struct XrayReport {
 }
 
 /// Workflow and runner execution metadata.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RunContext {
     #[serde(default)]
     pub repository: Option<String>,
@@ -169,6 +351,42 @@ pub struct RunContext {
     pub runner_provider_confidence: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub runner_provider_evidence: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git_sha: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git_base_ref: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git_head_ref: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git_ref_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workflow_ref: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_number: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actor_kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub job_id: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub job_html_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runner_id: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runner_group_id: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queue_wait_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub setup_job_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workflow_job_count: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workflow_failed_jobs: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workflow_critical_path_share: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repository_visibility: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub action_inventory: Vec<ActionRefInfo>,
     pub step_name_source: StepNameSource,
     pub pre_started_at_utc: String,
     #[serde(default)]
@@ -178,6 +396,7 @@ pub struct RunContext {
 }
 
 /// Runner hardware, kernel, and virtualization identity captured once at `init`.
+#[allow(clippy::struct_excessive_bools)]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct HardwareFingerprint {
     pub os_family: String,
@@ -218,6 +437,28 @@ pub struct HardwareFingerprint {
     pub region_hint: Option<String>,
     #[serde(default)]
     pub asn_hint: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dmi_chassis_asset_tag: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dmi_board_vendor: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cpu_isa_flags: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_l2_cache_kib: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_l3_cache_kib: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub numa_nodes: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub smt_active: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_max_mhz: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_cur_mhz: Option<u32>,
+    #[serde(default)]
+    pub in_container: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kernel_cloud_flavor: Option<String>,
 }
 
 /// Storage mount and host network interface topology.
@@ -261,6 +502,20 @@ pub struct MountInfo {
     pub rotational: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scheduler: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mount_options: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub block_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queue_nr_requests: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inodes_total: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_avail_inodes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_avail_inodes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end_avail_inodes: Option<u64>,
 }
 
 /// Per-device block I/O delta captured inside a single sampling interval.
@@ -272,6 +527,10 @@ pub struct DiskDevSample {
     pub read_ops: u64,
     pub write_ops: u64,
     pub io_ms: u64,
+    #[serde(default)]
+    pub read_ms: u64,
+    #[serde(default)]
+    pub write_ms: u64,
 }
 
 /// Per-interface network byte delta captured inside a single sampling interval.
@@ -293,6 +552,10 @@ pub struct DiskDevSummary {
     pub read_ops: u64,
     pub write_ops: u64,
     pub io_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avg_read_ms: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avg_write_ms: Option<f64>,
 }
 
 /// Aggregated per-interface network I/O summary across a step or full job.
@@ -349,6 +612,42 @@ pub struct Sample1Hz {
     pub disk_devs: Vec<DiskDevSample>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub net_ifaces: Vec<NetIfaceSample>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub procs_running: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub procs_blocked: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ctxt_per_s: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forks_per_s: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oom_kills_delta: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pswpin_per_s: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pswpout_per_s: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pgmajfault_per_s: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allocstall_delta: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fd_allocated: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fd_max: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cgroup_throttled_ms_delta: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cgroup_mem_current_mib: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tcp_retrans_delta: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tcp_out_segs_delta: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tcp_in_errs_delta: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sockets_used: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tcp_inuse: Option<u64>,
 }
 
 /// Per-step rolled-up resource summary and bottleneck classification.
@@ -444,6 +743,8 @@ pub struct ProcessSpan {
     pub write_mib: f64,
     #[serde(default)]
     pub truncated: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub threads: Option<u32>,
 }
 
 /// Bounded post-job workspace forensic probe results.
@@ -459,9 +760,14 @@ pub struct WorkspaceForensics {
     pub mtime: Option<MtimeForensics>,
     #[serde(default)]
     pub cache_dirs: Vec<CacheDirInfo>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stack_tags: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tool_cache_versions: Vec<String>,
 }
 
 /// Git repository depth probe summary.
+#[allow(clippy::struct_excessive_bools)]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GitForensics {
     pub is_repo: bool,
@@ -472,6 +778,14 @@ pub struct GitForensics {
     pub fetch_depth_zero_suspected: bool,
     #[serde(default)]
     pub checkout_step_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pack_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lfs_bytes: Option<u64>,
+    #[serde(default)]
+    pub has_submodules: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tracked_file_count: Option<u64>,
 }
 
 /// Tracked-file `mtime` uniformity probe summary.
@@ -573,9 +887,201 @@ pub struct FailureAutopsy {
     pub trailing_min_root_avail_mib: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trailing_psi_mem_full_max_pct: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kernel_oom_kills: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cgroup_oom_kills: Option<u64>,
 }
 
-/// Deterministic diagnostic finding (`XRAY-001` through `XRAY-013`).
+/// Physical cloud placement, region/zone, instance SKU, and egress network attribution.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MachinePlacement {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cloud_provider: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub region: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub availability_zone: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub availability_zone_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instance_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capacity_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asn: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub as_org: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cf_colo: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub country: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub egress_region: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub region_source: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confidence: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub evidence: Vec<String>,
+}
+
+/// Container cgroup v1/v2 limits, CPU throttling, and memory event counters.
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CgroupLimits {
+    pub version: u8,
+    #[serde(default)]
+    pub in_container: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_quota_cores: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mem_limit_mib: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_throttled_periods: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_throttled_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mem_peak_mib: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mem_oom_events: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mem_oom_kill_events: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mem_high_events: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mem_max_events: Option<u64>,
+}
+
+/// Passive HTTP timing captured during existing wrapper calls (zero extra probes).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PassiveRttSample {
+    pub target: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dns_ms: Option<u64>,
+    pub ttfb_ms: u64,
+    pub total_ms: u64,
+}
+
+/// Aggregate TCP health, socket fan-out, link speed, and passive HTTP RTTs.
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
+pub struct NetworkHealthSummary {
+    #[serde(default)]
+    pub tcp_retrans_segs: u64,
+    #[serde(default)]
+    pub tcp_out_segs: u64,
+    #[serde(default)]
+    pub tcp_retrans_pct: f64,
+    #[serde(default)]
+    pub tcp_in_errs: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peak_sockets_used: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peak_tcp_inuse: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nic_speed_mbps: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nic_mtu: Option<u32>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub passive_rtts: Vec<PassiveRttSample>,
+}
+
+/// Native linker choice, timing, peak RSS, and build parallelism rollup.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LinkerSummary {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub detected_linkers: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dominant_linker: Option<String>,
+    #[serde(default)]
+    pub link_invocations: u32,
+    #[serde(default)]
+    pub link_duration_ms: u64,
+    #[serde(default)]
+    pub link_cpu_ms: u64,
+    #[serde(default)]
+    pub link_peak_rss_mib: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub detected_jobs_flags: Vec<String>,
+}
+
+/// Observed GitHub Action slug and version pinning status.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActionRefInfo {
+    pub slug: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ref_label: Option<String>,
+    #[serde(default)]
+    pub is_sha_pinned: bool,
+}
+
+/// Aggregate compiler cache hit/miss counters (`ccache` or `sccache`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CompilerCacheStats {
+    pub tool: String,
+    pub hits: u64,
+    pub misses: u64,
+    pub hit_rate_pct: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_size_mib: Option<f64>,
+}
+
+/// Aggregate Turborepo run summary counters parsed from `.turbo/runs/*.json`.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TurboTraceSummary {
+    pub runs_parsed: u32,
+    pub total_tasks: u32,
+    pub local_hits: u32,
+    pub remote_hits: u32,
+    pub misses: u32,
+}
+
+/// Lightweight summary of Cargo HTML timing reports present in `target/cargo-timings/`.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CargoTimingsSummary {
+    pub reports_found: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub units_compiled: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_duration_ms: Option<u64>,
+}
+
+/// Optional local correlation handoff written by `warmstash/cache`.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WarmstashCacheHandoff {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hit_kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mount_backend: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mount_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub save_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fetched_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delta_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dirty_files: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cf_colo: Option<String>,
+}
+
+/// Deep build-tool trace bundle collected when the `tools` group is enabled.
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ToolTraces {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ccache: Option<CompilerCacheStats>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sccache: Option<CompilerCacheStats>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turbo: Option<TurboTraceSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cargo_timings: Option<CargoTimingsSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warmstash_cache: Option<WarmstashCacheHandoff>,
+}
+
+/// Deterministic diagnostic finding (`XRAY-001` through `XRAY-018`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Finding {
     pub id: String,
@@ -604,4 +1110,58 @@ pub struct CollectorMeta {
     pub forensics_ms: u64,
     #[serde(default)]
     pub warnings: Vec<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn collector_group_presets_and_delta_specs() {
+        assert_eq!(
+            preset_groups(TelemetryLevel::Minimal),
+            vec![CollectorGroup::System]
+        );
+        assert_eq!(
+            preset_groups(TelemetryLevel::Lite),
+            vec![
+                CollectorGroup::System,
+                CollectorGroup::Placement,
+                CollectorGroup::Github,
+            ]
+        );
+        assert_eq!(
+            resolve_collector_groups(
+                TelemetryLevel::Standard,
+                Some("-workspace,-processes,+tools")
+            )
+            .unwrap(),
+            vec![
+                CollectorGroup::System,
+                CollectorGroup::Placement,
+                CollectorGroup::Github,
+                CollectorGroup::Network,
+                CollectorGroup::Tools,
+            ]
+        );
+        // `system` cannot be removed.
+        assert_eq!(
+            resolve_collector_groups(TelemetryLevel::Minimal, Some("-system")).unwrap(),
+            vec![CollectorGroup::System]
+        );
+        // Explicit list always includes `system`.
+        assert_eq!(
+            resolve_collector_groups(TelemetryLevel::Standard, Some("placement, github")).unwrap(),
+            vec![
+                CollectorGroup::System,
+                CollectorGroup::Placement,
+                CollectorGroup::Github,
+            ]
+        );
+        // Mixed delta and bare tokens rejected.
+        assert!(
+            resolve_collector_groups(TelemetryLevel::Standard, Some("placement,+tools")).is_err()
+        );
+        assert!(resolve_collector_groups(TelemetryLevel::Standard, Some("+bogus")).is_err());
+    }
 }

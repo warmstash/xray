@@ -20,6 +20,16 @@ pub struct ReportDiff {
     pub head_runner_provider: Option<String>,
     #[serde(default)]
     pub provider_mismatch: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_cloud_provider: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head_cloud_provider: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_region: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head_region: Option<String>,
+    #[serde(default)]
+    pub region_mismatch: bool,
     pub normalization_ratio: Option<f64>,
     pub base_wall_ms: u64,
     pub head_wall_ms: u64,
@@ -90,6 +100,28 @@ pub fn diff_reports(base: &XrayReport, head: &XrayReport) -> ReportDiff {
         (Some(b), Some(h)) => b != h,
         _ => false,
     };
+    let base_cloud_provider = base
+        .placement
+        .as_ref()
+        .and_then(|p| p.cloud_provider.clone());
+    let head_cloud_provider = head
+        .placement
+        .as_ref()
+        .and_then(|p| p.cloud_provider.clone());
+    let base_region = base
+        .placement
+        .as_ref()
+        .and_then(|p| p.region.clone())
+        .or_else(|| base.hardware.region_hint.clone());
+    let head_region = head
+        .placement
+        .as_ref()
+        .and_then(|p| p.region.clone())
+        .or_else(|| head.hardware.region_hint.clone());
+    let region_mismatch = match (base_region.as_deref(), head_region.as_deref()) {
+        (Some(b), Some(h)) => !b.eq_ignore_ascii_case(h),
+        _ => false,
+    };
 
     let normalization_ratio = match (
         base.hardware.cpu_reference_index,
@@ -137,6 +169,11 @@ pub fn diff_reports(base: &XrayReport, head: &XrayReport) -> ReportDiff {
         base_runner_provider,
         head_runner_provider,
         provider_mismatch,
+        base_cloud_provider,
+        head_cloud_provider,
+        base_region,
+        head_region,
+        region_mismatch,
         normalization_ratio,
         base_wall_ms: base_wall,
         head_wall_ms: head_wall,
@@ -221,6 +258,15 @@ pub fn render_diff_markdown(diff: &ReportDiff) -> String {
         let _ = writeln!(
             out,
             "> [!WARNING]\n> **Runner provider mismatch** — base ran on `{bp}`, head ran on `{hp}`.\n"
+        );
+    }
+
+    if diff.region_mismatch {
+        let br = sanitize_md_plain(diff.base_region.as_deref().unwrap_or("unknown"));
+        let hr = sanitize_md_plain(diff.head_region.as_deref().unwrap_or("unknown"));
+        let _ = writeln!(
+            out,
+            "> [!WARNING]\n> **Runner region mismatch** — base ran in `{br}`, head ran in `{hr}`.\n"
         );
     }
 

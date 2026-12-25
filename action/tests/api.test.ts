@@ -1,7 +1,7 @@
 import * as http from "node:http";
 import * as assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { fetchJobSteps } from "../src/api";
+import { fetchJobSteps, fetchJobStepsWithMeta } from "../src/api";
 
 function startServer(
   handler: (req: http.IncomingMessage, res: http.ServerResponse) => void,
@@ -38,12 +38,19 @@ describe("GitHub Jobs API step-name fetcher", () => {
               steps: [{ number: 1, name: "Old step" }],
             },
             {
+              id: 777,
+              html_url: "https://github.com/warmstash/xray/actions/runs/99/job/777",
               name: "Active Job",
+              runner_id: 42,
               runner_name: "runner-1",
+              runner_group_id: 7,
               runner_group_name: "Blacksmith Fleet",
               labels: ["blacksmith-4vcpu-ubuntu-2404"],
               status: "in_progress",
+              created_at: "2026-12-19T12:04:50Z",
               started_at: "2026-12-19T12:05:00Z",
+              head_sha: "abc123",
+              head_branch: "main",
               steps: [
                 { number: 1, name: "Set up job", conclusion: "success" },
                 { number: 2, name: "Build", conclusion: "success" },
@@ -75,6 +82,22 @@ describe("GitHub Jobs API step-name fetcher", () => {
       assert.deepEqual(res?.runner_labels, ["blacksmith-4vcpu-ubuntu-2404"]);
       assert.equal(res?.steps.length, 2);
       assert.equal(res?.steps[1]?.name, "Build");
+      assert.equal(res?.job_id, 777);
+      assert.equal(res?.runner_id, 42);
+      assert.equal(res?.runner_group_id, 7);
+      assert.equal(res?.workflow_job_count, 3);
+      assert.equal(res?.workflow_failed_jobs, 0);
+      assert.equal(res?.head_branch, "main");
+      const withMeta = await fetchJobStepsWithMeta({
+        token: "ghs_test",
+        repository: "warmstash/xray",
+        runId: "99",
+        runAttempt: "2",
+        runnerName: "runner-1",
+        apiBaseUrl: srv.url,
+        timeoutMs: 1000,
+      });
+      assert.ok(withMeta && withMeta.rttMs >= 0);
     } finally {
       await srv.close();
     }

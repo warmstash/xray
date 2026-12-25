@@ -93,6 +93,9 @@ describe("lifecycle & chaos tests", () => {
       GITHUB_REF: "refs/heads/main",
       RUNNER_NAME: "gh-runner-1",
       BLACKSMITH_ENV: "sensitive-region-value",
+      BLACKSMITH_REGION: "us-east-2",
+      RUNS_ON_INSTANCE_TYPE: "c7i.2xlarge",
+      GITHUB_SHA: "deadbeef",
       GITHUB_TOKEN: "ghs_secret",
       ACTIONS_ID_TOKEN_REQUEST_TOKEN: "oidc_secret",
       ARBITRARY_SECRET: "do-not-leak",
@@ -107,8 +110,11 @@ describe("lifecycle & chaos tests", () => {
     assert.equal(filtered["GITHUB_WORKFLOW"], "Bench TS");
     assert.equal(filtered["GITHUB_EVENT_NAME"], "workflow_dispatch");
     assert.equal(filtered["GITHUB_REF"], "refs/heads/main");
+    assert.equal(filtered["GITHUB_SHA"], "deadbeef");
     assert.equal(filtered["RUNNER_NAME"], "gh-runner-1");
     assert.equal(filtered["BLACKSMITH_ENV"], "1");
+    assert.equal(filtered["BLACKSMITH_REGION"], "us-east-2");
+    assert.equal(filtered["RUNS_ON_INSTANCE_TYPE"], "c7i.2xlarge");
     assert.equal(filtered["GITHUB_TOKEN"], undefined);
     assert.equal(filtered["ACTIONS_ID_TOKEN_REQUEST_TOKEN"], undefined);
     assert.equal(filtered["ARBITRARY_SECRET"], undefined);
@@ -266,26 +272,71 @@ describe("lifecycle & chaos tests", () => {
       const tmp = makeTempDir(`xray-lc-${plat}-`);
       const restore = resetEnv(tmp, {
         "INPUT_BINARY-CDN-URL": "http://127.0.0.1:1",
+        "INPUT_FETCH-STEP-NAMES": "true",
+        "INPUT_GITHUB-TOKEN": "ghs_test",
       });
+      const srv = http.createServer((_req, res) => {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(
+          JSON.stringify({
+            jobs: [
+              {
+                name: "Matrix Job",
+                runner_name: "local-test-runner",
+                labels: ["macos-15"],
+                runner_group_name: "GitHub Actions",
+                status: "in_progress",
+                created_at: "2026-12-19T12:00:00Z",
+                started_at: "2026-12-19T12:00:08Z",
+                steps: [
+                  {
+                    number: 1,
+                    name: "Checkout",
+                    conclusion: "success",
+                    started_at: "2026-12-19T12:00:08Z",
+                    completed_at: "2026-12-19T12:00:12Z",
+                  },
+                ],
+              },
+            ],
+          }),
+        );
+      });
+      await new Promise<void>((r) => srv.listen(0, "127.0.0.1", () => r()));
+      const addr = srv.address();
+      if (!addr || typeof addr === "string") throw new Error("bad addr");
       try {
         await runPre({
           platform: plat,
           arch,
           skipLocalDiscovery: true,
           githubReleasesBaseUrl: null,
+          imdsDmiHint: null,
         });
         runMain();
-        await runPost();
+        await runPost({ apiBaseUrl: `http://127.0.0.1:${addr.port}` });
         assert.equal(process.exitCode, 0);
 
         const outputs = parseOutputs(process.env["GITHUB_OUTPUT"] ?? "");
         assert.equal(outputs["root-disk"], "unknown");
+        assert.equal(outputs["queue-wait-ms"], "8000");
         const report = JSON.parse(
           fs.readFileSync(outputs["report-json-path"] ?? "", "utf8"),
-        ) as { schema_version: string; hardware: { os_family: string }; samples: unknown[] };
+        ) as {
+          schema_version: string;
+          hardware: { os_family: string };
+          samples: unknown[];
+          steps: Array<{ name: string }>;
+          run_context: { queue_wait_ms?: number; runner_group?: string };
+          storage: { mounts: Array<{ path: string; total_mib: number }> };
+        };
         assert.equal(report.schema_version, "1.0");
         assert.equal(report.hardware.os_family, expectedOs);
         assert.deepEqual(report.samples, []);
+        assert.equal(report.steps[0]?.name, "Checkout");
+        assert.equal(report.run_context.queue_wait_ms, 8000);
+        assert.equal(report.run_context.runner_group, "GitHub Actions");
+        assert.ok((report.storage.mounts[0]?.total_mib ?? 0) > 0);
 
         const summary = fs.readFileSync(
           process.env["GITHUB_STEP_SUMMARY"] ?? "",
@@ -293,6 +344,7 @@ describe("lifecycle & chaos tests", () => {
         );
         assert.ok(summary.includes("Linux-only"));
       } finally {
+        await new Promise<void>((r) => srv.close(() => r()));
         restore();
         fs.rmSync(tmp, { recursive: true, force: true });
       }

@@ -129,11 +129,12 @@ pub fn redact_argv(argv: &[&str]) -> Option<String> {
     Some(out.join(" "))
 }
 
-/// Extracts an action `<owner>/<repo>` slug from a JS action `/proc/<pid>/cmdline`.
+/// Extracts an action `<owner>/<repo>` slug and sanitized `<ref>` from a JS action `/proc/<pid>/cmdline`.
 ///
-/// Strictly parses `/_actions/<owner>/<repo>/<ref>/...` and discards `<ref>`, paths, and args.
+/// Strictly parses `/_actions/<owner>/<repo>/<ref>/...` and discards paths and args.
+/// 40-hex-character commit SHAs are normalized to `"sha-pinned"`.
 #[must_use]
-pub fn extract_action_slug(cmdline: &[u8]) -> Option<String> {
+pub fn extract_action_slug_and_ref(cmdline: &[u8]) -> Option<(String, Option<String>)> {
     for part in cmdline.split(|&b| b == 0) {
         let s = std::str::from_utf8(part).ok()?;
         if let Some(idx) = s.find("/_actions/") {
@@ -142,9 +143,37 @@ pub fn extract_action_slug(cmdline: &[u8]) -> Option<String> {
             let owner = segs.next()?;
             let repo = segs.next()?;
             if is_safe_slug_part(owner) && is_safe_slug_part(repo) {
-                return Some(format!("{owner}/{repo}"));
+                let raw_ref = segs.next().and_then(sanitize_action_ref);
+                return Some((format!("{owner}/{repo}"), raw_ref));
             }
         }
+    }
+    None
+}
+
+/// Extracts an action `<owner>/<repo>` slug from a JS action `/proc/<pid>/cmdline`.
+#[must_use]
+pub fn extract_action_slug(cmdline: &[u8]) -> Option<String> {
+    extract_action_slug_and_ref(cmdline).map(|(slug, _)| slug)
+}
+
+fn sanitize_action_ref(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 64 {
+        return None;
+    }
+    if trimmed.len() == 40 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Some("sha-pinned".to_string());
+    }
+    if matches!(trimmed, "main" | "master") {
+        return Some(trimmed.to_string());
+    }
+    if trimmed
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+        && (trimmed.starts_with('v') || trimmed.as_bytes()[0].is_ascii_digit())
+    {
+        return Some(trimmed.to_string());
     }
     None
 }
@@ -733,6 +762,18 @@ mod tests {
         assert_eq!(
             extract_action_slug(checkout),
             Some("actions/checkout".to_string())
+        );
+        assert_eq!(
+            extract_action_slug_and_ref(checkout),
+            Some(("actions/checkout".to_string(), Some("v4".to_string())))
+        );
+        let pinned = b"node\0/work/_actions/actions/checkout/3d3c42e5aac5ba805825da76410c181273ba90b1/dist/index.js\0";
+        assert_eq!(
+            extract_action_slug_and_ref(pinned),
+            Some((
+                "actions/checkout".to_string(),
+                Some("sha-pinned".to_string())
+            ))
         );
         assert!(!is_xray_action_cmdline(checkout));
 

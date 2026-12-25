@@ -9,14 +9,18 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::Serialize;
 use xray_protocol::{
-    DiskTransport, HardwareFingerprint, InitState, MountInfo, PidIdentity, StorageTopology,
-    TelemetryLevel, SCHEMA_VERSION,
+    has_group, preset_groups, CgroupLimits, CollectorGroup, DiskTransport, HardwareFingerprint,
+    InitState, MachinePlacement, MountInfo, PidIdentity, StorageTopology, TelemetryLevel,
+    SCHEMA_VERSION,
 };
 
 use crate::proc_parsers::{
     classify_cpu_sku, classify_disk_transport, format_rfc3339_utc_ms, parse_block_scheduler,
-    parse_cpuinfo, parse_net_dev, parse_proc_filesystems, parse_proc_meminfo, parse_proc_mounts,
-    parse_proc_pid_stat,
+    parse_cache_size_kib, parse_cgroup_mem_limit_mib, parse_cgroup_v2_cpu_max,
+    parse_cgroup_v2_cpu_stat, parse_cgroup_v2_mem_events, parse_cloud_init_instance_data,
+    parse_cpuinfo, parse_net_dev, parse_node_online_count, parse_proc_filesystems,
+    parse_proc_meminfo, parse_proc_mounts, parse_proc_pid_stat, parse_resolv_conf_placement,
+    round2,
 };
 use crate::SamplerError;
 
@@ -140,10 +144,22 @@ pub fn load_init_state(path: &Path) -> Result<InitState, SamplerError> {
     Ok(serde_json::from_slice(&bytes)?)
 }
 
-/// Captures host hardware, storage topology, and `Runner.Worker` ancestry for `xray init`.
+/// Captures host hardware, storage topology, cgroup limits, optional local placement,
+/// and `Runner.Worker` ancestry for `xray init`.
 pub fn capture_init_state(
     workspace: Option<&Path>,
     telemetry_level: TelemetryLevel,
+    xray_version: &str,
+) -> Result<InitState, SamplerError> {
+    let groups = preset_groups(telemetry_level);
+    capture_init_state_with_groups(workspace, telemetry_level, &groups, xray_version)
+}
+
+/// Captures host hardware and optional group-gated signals for `xray init`.
+pub fn capture_init_state_with_groups(
+    workspace: Option<&Path>,
+    telemetry_level: TelemetryLevel,
+    telemetry_groups: &[CollectorGroup],
     xray_version: &str,
 ) -> Result<InitState, SamplerError> {
     let now_ms = utc_now_ms();
@@ -166,7 +182,29 @@ pub fn capture_init_state(
     let dmi_sys_vendor = read_trimmed_opt("/sys/class/dmi/id/sys_vendor");
     let dmi_product_name = read_trimmed_opt("/sys/class/dmi/id/product_name");
     let dmi_bios_version = read_trimmed_opt("/sys/class/dmi/id/bios_version");
+    let dmi_board_vendor = read_trimmed_opt("/sys/class/dmi/id/board_vendor");
+    let dmi_chassis_asset_tag = read_safe_chassis_asset_tag();
     let hypervisor = infer_hypervisor(dmi_sys_vendor.as_deref(), dmi_product_name.as_deref());
+
+    let (cpu_l2_cache_kib, cpu_l3_cache_kib) = read_cpu_cache_sizes();
+    let numa_nodes = read_trimmed_opt("/sys/devices/system/node/online")
+        .and_then(|s| parse_node_online_count(&s));
+    let smt_active =
+        read_trimmed_opt("/sys/devices/system/cpu/smt/active").and_then(|v| match v.as_str() {
+            "1" => Some(true),
+            "0" => Some(false),
+            _ => None,
+        });
+    let cpu_max_mhz = read_trimmed_opt("/sys/devices/system/cpu/cpu0/cpufreq/cpuinfo_max_freq")
+        .and_then(|v| v.parse::<u32>().ok())
+        .map(|khz| khz / 1000);
+    let cpu_cur_mhz = read_trimmed_opt("/sys/devices/system/cpu/cpu0/cpufreq/scaling_cur_freq")
+        .and_then(|v| v.parse::<u32>().ok())
+        .map(|khz| khz / 1000);
+
+    let in_container = detect_in_container();
+    let kernel_cloud_flavor = infer_kernel_cloud_flavor(&kernel_release);
+    let cgroup = read_cgroup_limits(in_container);
 
     let hardware = HardwareFingerprint {
         os_family: "linux".to_string(),
@@ -191,20 +229,44 @@ pub fn capture_init_state(
         psi_available,
         region_hint: None,
         asn_hint: None,
+        dmi_chassis_asset_tag,
+        dmi_board_vendor,
+        cpu_isa_flags: cpuinfo.isa_flags,
+        cpu_l2_cache_kib,
+        cpu_l3_cache_kib,
+        numa_nodes,
+        smt_active,
+        cpu_max_mhz,
+        cpu_cur_mhz,
+        in_container,
+        kernel_cloud_flavor,
     };
 
     let storage = capture_storage_topology(workspace);
-    let (runner_worker_pid, excluded_pids) = find_runner_worker_and_exclusions();
+    let local_placement = if has_group(telemetry_groups, CollectorGroup::Placement) {
+        capture_local_placement(&hardware, &storage)
+    } else {
+        None
+    };
+    let (runner_worker_pid, excluded_pids) =
+        if has_group(telemetry_groups, CollectorGroup::Processes) {
+            find_runner_worker_and_exclusions()
+        } else {
+            (None, Vec::new())
+        };
 
     Ok(InitState {
         schema_version: SCHEMA_VERSION.to_string(),
         xray_version: xray_version.to_string(),
         telemetry_level,
+        telemetry_groups: telemetry_groups.to_vec(),
         pre_started_at_utc: format_rfc3339_utc_ms(now_ms),
         pre_started_at_ms: now_ms,
         runner_worker_pid,
         excluded_pids,
         hardware,
+        cgroup,
+        local_placement,
         storage,
     })
 }
@@ -268,9 +330,19 @@ pub fn read_stacked_dm_devs<S: std::hash::BuildHasher>(
     stacked
 }
 
-/// Returns `(dev_id, total_mib, avail_mib)` for `path` using `stat` and `statvfs`.
+/// Mount space and inode snapshot returned by a single `stat` + `statvfs` pair.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MountSpace {
+    pub dev_id: u64,
+    pub total_mib: u64,
+    pub avail_mib: u64,
+    pub inodes_total: Option<u64>,
+    pub inodes_avail: Option<u64>,
+}
+
+/// Returns `(dev_id, total_mib, avail_mib)` and optional inode counts for `path`.
 #[must_use]
-pub fn stat_mount_space(path: &Path) -> Option<(u64, u64, u64)> {
+pub fn stat_mount_space_ext(path: &Path) -> Option<MountSpace> {
     let c_path = CString::new(path.as_os_str().as_bytes()).ok()?;
     let mut st = std::mem::MaybeUninit::<libc::stat>::zeroed();
     // SAFETY: `c_path` is a valid NUL-terminated string and `st` points to writable `libc::stat`.
@@ -297,11 +369,21 @@ pub fn stat_mount_space(path: &Path) -> Option<(u64, u64, u64)> {
     };
     let total_bytes = vfs.f_blocks.saturating_mul(frag);
     let avail_bytes = vfs.f_bavail.saturating_mul(frag);
-    Some((
-        st.st_dev,
-        total_bytes / (1024 * 1024),
-        avail_bytes / (1024 * 1024),
-    ))
+    let inodes_total = (vfs.f_files > 0).then_some(vfs.f_files);
+    let inodes_avail = (vfs.f_files > 0).then_some(vfs.f_favail);
+    Some(MountSpace {
+        dev_id: st.st_dev,
+        total_mib: total_bytes / (1024 * 1024),
+        avail_mib: avail_bytes / (1024 * 1024),
+        inodes_total,
+        inodes_avail,
+    })
+}
+
+/// Returns `(dev_id, total_mib, avail_mib)` for `path` using `stat` and `statvfs`.
+#[must_use]
+pub fn stat_mount_space(path: &Path) -> Option<(u64, u64, u64)> {
+    stat_mount_space_ext(path).map(|m| (m.dev_id, m.total_mib, m.avail_mib))
 }
 
 fn capture_storage_topology(workspace: Option<&Path>) -> StorageTopology {
@@ -325,9 +407,12 @@ fn capture_storage_topology(workspace: Option<&Path>) -> StorageTopology {
         if !path.exists() {
             continue;
         }
-        let Some((dev_id, total_mib, avail_mib)) = stat_mount_space(&path) else {
+        let Some(ms) = stat_mount_space_ext(&path) else {
             continue;
         };
+        let dev_id = ms.dev_id;
+        let total_mib = ms.total_mib;
+        let avail_mib = ms.avail_mib;
         let path_str = path.to_string_lossy().into_owned();
         if path_str == "/tmp" {
             tmp_dev_id = Some(dev_id);
@@ -340,21 +425,29 @@ fn capture_storage_topology(workspace: Option<&Path>) -> StorageTopology {
         let matched_mount = find_best_mount(&proc_mounts, &path);
         let device = matched_mount.as_ref().map(|m| m.device.clone());
         let fs_type = matched_mount.as_ref().map(|m| m.fs_type.clone());
+        let mount_options = matched_mount
+            .as_ref()
+            .map_or_else(Vec::new, |m| m.options.clone());
         let parent_block_dev = resolve_parent_block_dev(dev_id);
         let transport = classify_disk_transport(parent_block_dev.as_deref(), fs_type.as_deref());
         let is_ephemeral = path_str == "/mnt" && transport == DiskTransport::Nvme;
-        let (rotational, scheduler) = parent_block_dev.as_deref().map_or((None, None), |dev| {
-            let rot = read_trimmed_opt(&format!("/sys/block/{dev}/queue/rotational")).and_then(
-                |v| match v.as_str() {
-                    "0" => Some(false),
-                    "1" => Some(true),
-                    _ => None,
-                },
-            );
-            let sched = read_trimmed_opt(&format!("/sys/block/{dev}/queue/scheduler"))
-                .and_then(|s| parse_block_scheduler(&s));
-            (rot, sched)
-        });
+        let (rotational, scheduler, block_model, queue_nr_requests) =
+            parent_block_dev
+                .as_deref()
+                .map_or((None, None, None, None), |dev| {
+                    let rot = read_trimmed_opt(&format!("/sys/block/{dev}/queue/rotational"))
+                        .and_then(|v| match v.as_str() {
+                            "0" => Some(false),
+                            "1" => Some(true),
+                            _ => None,
+                        });
+                    let sched = read_trimmed_opt(&format!("/sys/block/{dev}/queue/scheduler"))
+                        .and_then(|s| parse_block_scheduler(&s));
+                    let model = read_trimmed_opt(&format!("/sys/block/{dev}/device/model"));
+                    let nr_req = read_trimmed_opt(&format!("/sys/block/{dev}/queue/nr_requests"))
+                        .and_then(|v| v.parse::<u32>().ok());
+                    (rot, sched, model, nr_req)
+                });
 
         mounts.push(MountInfo {
             path: path_str,
@@ -370,6 +463,13 @@ fn capture_storage_topology(workspace: Option<&Path>) -> StorageTopology {
             end_avail_mib: avail_mib,
             rotational,
             scheduler,
+            mount_options,
+            block_model,
+            queue_nr_requests,
+            inodes_total: ms.inodes_total,
+            start_avail_inodes: ms.inodes_avail,
+            min_avail_inodes: ms.inodes_avail,
+            end_avail_inodes: ms.inodes_avail,
         });
     }
 
@@ -539,6 +639,257 @@ fn infer_hypervisor(vendor: Option<&str>, product: Option<&str>) -> Option<Strin
         Some("Bare Metal".to_string())
     } else {
         None
+    }
+}
+
+/// Reads current container cgroup v2 or v1 limits and event counters.
+#[must_use]
+pub fn read_cgroup_limits(in_container: bool) -> Option<CgroupLimits> {
+    if Path::new("/sys/fs/cgroup/cgroup.controllers").exists() {
+        let cpu_quota_cores =
+            read_trimmed_opt("/sys/fs/cgroup/cpu.max").and_then(|t| parse_cgroup_v2_cpu_max(&t));
+        let (cpu_throttled_periods, cpu_throttled_usec) =
+            read_trimmed_opt("/sys/fs/cgroup/cpu.stat")
+                .map_or((None, None), |t| parse_cgroup_v2_cpu_stat(&t));
+        let mem_limit_mib = read_trimmed_opt("/sys/fs/cgroup/memory.max")
+            .and_then(|t| parse_cgroup_mem_limit_mib(&t));
+        let mem_peak_mib = read_trimmed_opt("/sys/fs/cgroup/memory.peak")
+            .and_then(|t| parse_cgroup_mem_limit_mib(&t));
+        let mut lim = read_trimmed_opt("/sys/fs/cgroup/memory.events")
+            .map_or_else(CgroupLimits::default, |t| parse_cgroup_v2_mem_events(&t));
+        lim.version = 2;
+        lim.in_container = in_container;
+        lim.cpu_quota_cores = cpu_quota_cores;
+        lim.mem_limit_mib = mem_limit_mib;
+        lim.cpu_throttled_periods = cpu_throttled_periods;
+        lim.cpu_throttled_ms = cpu_throttled_usec.map(|us| us / 1000);
+        lim.mem_peak_mib = mem_peak_mib;
+        return Some(lim);
+    }
+
+    // Fallback: cgroup v1.
+    let v1_quota = read_trimmed_opt("/sys/fs/cgroup/cpu/cpu.cfs_quota_us")
+        .and_then(|s| s.parse::<i64>().ok())
+        .filter(|&q| q > 0);
+    let v1_period = read_trimmed_opt("/sys/fs/cgroup/cpu/cpu.cfs_period_us")
+        .and_then(|s| s.parse::<i64>().ok())
+        .filter(|&p| p > 0);
+    let cpu_quota_cores = match (v1_quota, v1_period) {
+        (Some(q), Some(p)) => Some(round2(q as f64 / p as f64)),
+        _ => None,
+    };
+    let mem_limit_mib = read_trimmed_opt("/sys/fs/cgroup/memory/memory.limit_in_bytes")
+        .and_then(|t| parse_cgroup_mem_limit_mib(&t));
+    let mem_peak_mib = read_trimmed_opt("/sys/fs/cgroup/memory/memory.max_usage_in_bytes")
+        .and_then(|t| parse_cgroup_mem_limit_mib(&t));
+    if cpu_quota_cores.is_some() || mem_limit_mib.is_some() || in_container {
+        return Some(CgroupLimits {
+            version: 1,
+            in_container,
+            cpu_quota_cores,
+            mem_limit_mib,
+            mem_peak_mib,
+            ..CgroupLimits::default()
+        });
+    }
+    None
+}
+
+/// Reads current cgroup cumulative `(throttled_usec, mem_current_mib)` cheaply on 1 Hz ticks.
+#[must_use]
+pub fn read_cgroup_tick() -> (Option<u64>, Option<u64>) {
+    if Path::new("/sys/fs/cgroup/cgroup.controllers").exists() {
+        let throttled_usec = read_trimmed_opt("/sys/fs/cgroup/cpu.stat")
+            .and_then(|t| parse_cgroup_v2_cpu_stat(&t).1);
+        let mem_cur = read_trimmed_opt("/sys/fs/cgroup/memory.current")
+            .and_then(|t| t.parse::<u64>().ok())
+            .map(|b| b / (1024 * 1024));
+        (throttled_usec, mem_cur)
+    } else {
+        let mem_cur = read_trimmed_opt("/sys/fs/cgroup/memory/memory.usage_in_bytes")
+            .and_then(|t| t.parse::<u64>().ok())
+            .map(|b| b / (1024 * 1024));
+        (None, mem_cur)
+    }
+}
+
+fn read_safe_chassis_asset_tag() -> Option<String> {
+    const KNOWN_CLOUD_TAGS: &[&str] = &[
+        "7783-7084-3265-9085-8269-3286-77",
+        "oraclecloud.com",
+        "hetzner",
+        "digitalocean",
+        "amazon ec2",
+        "google",
+    ];
+    let raw = read_trimmed_opt("/sys/class/dmi/id/chassis_asset_tag")?;
+    let low = raw.to_ascii_lowercase();
+    if KNOWN_CLOUD_TAGS.iter().any(|t| low.contains(t)) {
+        return Some(raw);
+    }
+    None
+}
+
+fn read_cpu_cache_sizes() -> (Option<u64>, Option<u64>) {
+    let mut l2 = None;
+    let mut l3 = None;
+    let Ok(entries) = fs::read_dir("/sys/devices/system/cpu/cpu0/cache") else {
+        return (None, None);
+    };
+    for entry in entries.flatten() {
+        let p = entry.path();
+        let Some(level) = read_trimmed_opt(&p.join("level").to_string_lossy()) else {
+            continue;
+        };
+        let Some(size) = read_trimmed_opt(&p.join("size").to_string_lossy())
+            .and_then(|s| parse_cache_size_kib(&s))
+        else {
+            continue;
+        };
+        match level.as_str() {
+            "2" if l2.is_none() => l2 = Some(size),
+            "3" if l3.is_none() => l3 = Some(size),
+            _ => {}
+        }
+    }
+    (l2, l3)
+}
+
+fn detect_in_container() -> bool {
+    if Path::new("/.dockerenv").exists() || Path::new("/run/.containerenv").exists() {
+        return true;
+    }
+    if let Some(cg) = read_to_string_opt("/proc/1/cgroup") {
+        let low = cg.to_ascii_lowercase();
+        if low.contains("docker")
+            || low.contains("kubepods")
+            || low.contains("containerd")
+            || low.contains("libpod")
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn infer_kernel_cloud_flavor(kernel_release: &str) -> Option<String> {
+    let low = kernel_release.to_ascii_lowercase();
+    if low.contains("-azure") {
+        Some("azure".to_string())
+    } else if low.contains("-aws") {
+        Some("aws".to_string())
+    } else if low.contains("-gcp") || low.contains("-gke") {
+        Some("gcp".to_string())
+    } else if low.contains("-oracle") {
+        Some("oci".to_string())
+    } else {
+        None
+    }
+}
+
+fn read_capped_to_string(path: &Path, max_bytes: usize) -> Option<String> {
+    use std::io::Read;
+    let mut file = fs::File::open(path).ok()?;
+    let mut buf = Vec::with_capacity(max_bytes.min(32_768));
+    let mut take = (&mut file).take(max_bytes as u64);
+    take.read_to_end(&mut buf).ok()?;
+    String::from_utf8(buf).ok()
+}
+
+fn capture_local_placement(
+    hw: &HardwareFingerprint,
+    storage: &StorageTopology,
+) -> Option<MachinePlacement> {
+    // 1. World-readable cloud-init metadata (NEVER read instance-data-sensitive.json).
+    let mut placement =
+        read_capped_to_string(Path::new("/run/cloud-init/instance-data.json"), 262_144)
+            .and_then(|text| parse_cloud_init_instance_data(&text))
+            .unwrap_or_default();
+
+    // 2. `/etc/resolv.conf` search domain region/zone (zero GCP project leakage).
+    if let Some(resolv) = read_capped_to_string(Path::new("/etc/resolv.conf"), 16_384) {
+        if let Some((cloud, region, zone, tag)) = parse_resolv_conf_placement(&resolv) {
+            if placement.cloud_provider.is_none() {
+                placement.cloud_provider = Some(cloud.to_string());
+            }
+            if placement.region.is_none() && region.is_some() {
+                placement.region = region;
+                placement.region_source = Some("dns_search".to_string());
+                placement
+                    .confidence
+                    .get_or_insert_with(|| "high".to_string());
+            }
+            if placement.availability_zone.is_none() && zone.is_some() {
+                placement.availability_zone = zone;
+            }
+            placement.evidence.push(tag.to_string());
+        }
+    }
+
+    // 3. DMI chassis asset tag, NVMe model, kernel flavor, and AWS Nitro instance type.
+    if let Some(ref tag) = hw.dmi_chassis_asset_tag {
+        let low = tag.to_ascii_lowercase();
+        if low.contains("7783-7084-3265-9085-8269-3286-77") && placement.cloud_provider.is_none() {
+            placement.cloud_provider = Some("azure".to_string());
+            placement.evidence.push("dmi:azure-asset-tag".to_string());
+        } else if low.contains("oraclecloud") && placement.cloud_provider.is_none() {
+            placement.cloud_provider = Some("oci".to_string());
+            placement.evidence.push("dmi:oci-asset-tag".to_string());
+        }
+    }
+    for m in &storage.mounts {
+        if let Some(ref model) = m.block_model {
+            let low = model.to_ascii_lowercase();
+            if placement.cloud_provider.is_none() {
+                if low.contains("microsoft nvme") {
+                    placement.cloud_provider = Some("azure".to_string());
+                    placement.evidence.push("block:microsoft-nvme".to_string());
+                } else if low.contains("amazon ec2 nvme") {
+                    placement.cloud_provider = Some("aws".to_string());
+                    placement.evidence.push("block:ec2-nvme".to_string());
+                } else if low.contains("google ephemeraldisk")
+                    || low.contains("google persistentdisk")
+                {
+                    placement.cloud_provider = Some("gcp".to_string());
+                    placement.evidence.push("block:gcp-disk".to_string());
+                }
+            }
+        }
+    }
+    if placement.cloud_provider.is_none() {
+        if let Some(ref flavor) = hw.kernel_cloud_flavor {
+            placement.cloud_provider = Some(flavor.clone());
+            placement.evidence.push(format!("kernel:{flavor}"));
+        }
+    }
+    // AWS Nitro exposes exact instance type in `dmi_product_name` (e.g. `c7i.xlarge`).
+    if placement.instance_type.is_none() {
+        let vendor_low = hw
+            .dmi_sys_vendor
+            .as_deref()
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if let Some(ref prod) = hw.dmi_product_name {
+            if (vendor_low.contains("amazon") || placement.cloud_provider.as_deref() == Some("aws"))
+                && prod.contains('.')
+                && prod
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
+            {
+                placement.instance_type = Some(prod.clone());
+                placement.evidence.push(format!("dmi:instance_type={prod}"));
+            }
+        }
+    }
+
+    if placement.cloud_provider.is_none()
+        && placement.region.is_none()
+        && placement.availability_zone.is_none()
+        && placement.instance_type.is_none()
+    {
+        None
+    } else {
+        Some(placement)
     }
 }
 

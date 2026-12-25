@@ -11,18 +11,21 @@ use std::process::ExitCode;
 
 use serde::Serialize;
 use xray_protocol::{
-    AnnotationEntry, ApiStepsInput, BottleneckBadge, CollectorMeta, DiskTransport, RunContextInput,
-    Sample1Hz, SamplerRunOutput, StageMarker, TelemetryLevel, WorkspaceForensics, XrayReport,
-    SCHEMA_VERSION,
+    has_group, preset_groups, resolve_collector_groups, AnnotationEntry, ApiStepsInput,
+    BottleneckBadge, CollectorGroup, CollectorMeta, DiskTransport, PlacementHintsInput,
+    RunContextInput, Sample1Hz, SamplerRunOutput, StageMarker, TelemetryLevel, WorkspaceForensics,
+    XrayReport, SCHEMA_VERSION,
 };
 use xray_report::{
     build_report, diff_reports, parse_annotations_text, parse_markers_text, render_diff_markdown,
-    render_html_report, render_markdown_summary, run_workspace_forensics, BuildReportInput,
+    render_html_report, render_markdown_summary, run_tool_traces, run_workspace_forensics_ext,
+    BuildReportInput,
 };
 use xray_sampler::hardware::{ensure_private_state_dir, utc_now_ms, write_bytes_atomic_private};
 use xray_sampler::proc_parsers::format_rfc3339_utc_ms;
 use xray_sampler::{
-    capture_init_state, load_init_state, run_sampler_daemon, write_json_atomic, DaemonConfig,
+    capture_init_state_with_groups, load_init_state, run_sampler_daemon, write_json_atomic,
+    DaemonConfig,
 };
 
 const XRAY_VERSION: &str = match option_env!("XRAY_VERSION") {
@@ -57,15 +60,15 @@ Options:
 ";
 
 const INIT_USAGE: &str = "\
-Usage: xray init --state-dir <DIR> [--workspace <DIR>] [--telemetry-level standard|minimal]
+Usage: xray init --state-dir <DIR> [--workspace <DIR>] [--telemetry-level minimal|lite|standard|deep] [--collect <SPEC>]
 ";
 const SAMPLE_USAGE: &str = "\
 Usage: xray sample --state-dir <DIR> [--interval-ms <MS>] [--proc-interval-ms <MS>]
-                   [--telemetry-level standard|minimal] [--watch-pid <PID>]
-                   [--max-duration-ms <MS>]
+                   [--telemetry-level minimal|lite|standard|deep] [--collect <SPEC>]
+                   [--watch-pid <PID>] [--max-duration-ms <MS>]
 ";
 const FORENSICS_USAGE: &str = "\
-Usage: xray forensics --state-dir <DIR> [--workspace <DIR>] [--telemetry-level standard|minimal]
+Usage: xray forensics --state-dir <DIR> [--workspace <DIR>] [--telemetry-level minimal|lite|standard|deep] [--collect <SPEC>]
 ";
 const MARK_USAGE: &str = "\
 Usage: xray mark <LABEL> [--file <PATH>]
@@ -79,8 +82,8 @@ Usage: xray diff <BASE_JSON> <HEAD_JSON> [--format md|json] [--out <PATH>]
 const REPORT_USAGE: &str = "\
 Usage: xray report --state-dir <DIR> [--out-json <PATH>] [--out-md <PATH>] [--out-html <PATH>]
                    [--markers <PATH>] [--annotations <PATH>] [--api-steps <PATH>]
-                   [--context-json <PATH>] [--summary-title <STR>] [--workspace <DIR>]
-                   [--run-forensics]
+                   [--placement-json <PATH>] [--context-json <PATH>] [--summary-title <STR>]
+                   [--workspace <DIR>] [--run-forensics]
 ";
 
 #[derive(Debug, PartialEq, Eq)]
@@ -97,12 +100,14 @@ enum CliAction {
         state_dir: PathBuf,
         workspace: Option<PathBuf>,
         telemetry_level: TelemetryLevel,
+        collect: Option<String>,
     },
     Sample {
         state_dir: PathBuf,
         interval_ms: u64,
         proc_interval_ms: u64,
         telemetry_level: Option<TelemetryLevel>,
+        collect: Option<String>,
         watch_pid: Option<u32>,
         max_duration_ms: Option<u64>,
     },
@@ -110,6 +115,7 @@ enum CliAction {
         state_dir: PathBuf,
         workspace: Option<PathBuf>,
         telemetry_level: TelemetryLevel,
+        collect: Option<String>,
     },
     Mark {
         label: String,
@@ -137,6 +143,7 @@ struct ReportArgs {
     markers: Option<PathBuf>,
     annotations: Option<PathBuf>,
     api_steps: Option<PathBuf>,
+    placement_json: Option<PathBuf>,
     context_json: Option<PathBuf>,
     summary_title: Option<String>,
     workspace: Option<PathBuf>,
@@ -154,6 +161,14 @@ struct InitSummary<'a> {
     has_ephemeral_mnt: bool,
     kernel_release: &'a str,
     runner_worker_pid: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cloud_provider: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    runner_region: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    runner_zone: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    instance_type: Option<&'a str>,
     init_path: String,
 }
 
@@ -180,6 +195,16 @@ struct ReportCliSummary {
     findings_count: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     runner_provider: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cloud_provider: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    runner_region: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    runner_zone: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    instance_type: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    queue_wait_ms: Option<u64>,
 }
 
 fn main() -> ExitCode {
@@ -205,12 +230,19 @@ fn main() -> ExitCode {
             state_dir,
             workspace,
             telemetry_level,
-        } => run_init(&state_dir, workspace.as_deref(), telemetry_level),
+            collect,
+        } => run_init(
+            &state_dir,
+            workspace.as_deref(),
+            telemetry_level,
+            collect.as_deref(),
+        ),
         CliAction::Sample {
             state_dir,
             interval_ms,
             proc_interval_ms,
             telemetry_level,
+            collect,
             watch_pid,
             max_duration_ms,
         } => run_sample(
@@ -218,6 +250,7 @@ fn main() -> ExitCode {
             interval_ms,
             proc_interval_ms,
             telemetry_level,
+            collect.as_deref(),
             watch_pid,
             max_duration_ms,
         ),
@@ -225,7 +258,13 @@ fn main() -> ExitCode {
             state_dir,
             workspace,
             telemetry_level,
-        } => run_forensics(&state_dir, workspace.as_deref(), telemetry_level),
+            collect,
+        } => run_forensics(
+            &state_dir,
+            workspace.as_deref(),
+            telemetry_level,
+            collect.as_deref(),
+        ),
         CliAction::Mark { label, file } => run_mark(&label, file.as_deref()),
         CliAction::Annotate { pairs, file } => run_annotate(&pairs, file.as_deref()),
         CliAction::Diff {
@@ -286,10 +325,12 @@ fn split_flag(arg: &str) -> (&str, Option<&str>) {
 
 fn parse_telemetry_level(val: &str) -> Result<TelemetryLevel, String> {
     match val {
-        "standard" => Ok(TelemetryLevel::Standard),
         "minimal" => Ok(TelemetryLevel::Minimal),
+        "lite" => Ok(TelemetryLevel::Lite),
+        "standard" => Ok(TelemetryLevel::Standard),
+        "deep" => Ok(TelemetryLevel::Deep),
         other => Err(format!(
-            "invalid --telemetry-level '{other}' (expected 'standard' or 'minimal')"
+            "invalid --telemetry-level '{other}' (expected 'minimal', 'lite', 'standard', or 'deep')"
         )),
     }
 }
@@ -308,6 +349,7 @@ fn parse_init(args: &[String]) -> Result<CliAction, String> {
     let mut state_dir: Option<PathBuf> = None;
     let mut workspace: Option<PathBuf> = None;
     let mut telemetry_level = TelemetryLevel::Standard;
+    let mut collect: Option<String> = None;
     let mut iter = args.iter();
 
     while let Some(raw) = iter.next() {
@@ -323,6 +365,9 @@ fn parse_init(args: &[String]) -> Result<CliAction, String> {
             "--telemetry-level" => {
                 telemetry_level = parse_telemetry_level(next_flag_value(flag, inline, &mut iter)?)?;
             }
+            "--collect" => {
+                collect = Some(next_flag_value(flag, inline, &mut iter)?.to_string());
+            }
             other => return Err(format!("unknown option '{other}' for init")),
         }
     }
@@ -332,6 +377,7 @@ fn parse_init(args: &[String]) -> Result<CliAction, String> {
         state_dir,
         workspace,
         telemetry_level,
+        collect,
     })
 }
 
@@ -340,6 +386,7 @@ fn parse_sample(args: &[String]) -> Result<CliAction, String> {
     let mut interval_ms = 1000u64;
     let mut proc_interval_ms = 250u64;
     let mut telemetry_level = None;
+    let mut collect: Option<String> = None;
     let mut watch_pid = None;
     let mut max_duration_ms = None;
     let mut iter = args.iter();
@@ -362,6 +409,9 @@ fn parse_sample(args: &[String]) -> Result<CliAction, String> {
                     flag, inline, &mut iter,
                 )?)?);
             }
+            "--collect" => {
+                collect = Some(next_flag_value(flag, inline, &mut iter)?.to_string());
+            }
             "--watch-pid" => {
                 watch_pid = Some(parse_u32(flag, next_flag_value(flag, inline, &mut iter)?)?);
             }
@@ -378,6 +428,7 @@ fn parse_sample(args: &[String]) -> Result<CliAction, String> {
         interval_ms,
         proc_interval_ms,
         telemetry_level,
+        collect,
         watch_pid,
         max_duration_ms,
     })
@@ -387,6 +438,7 @@ fn parse_forensics(args: &[String]) -> Result<CliAction, String> {
     let mut state_dir: Option<PathBuf> = None;
     let mut workspace: Option<PathBuf> = None;
     let mut telemetry_level = TelemetryLevel::Standard;
+    let mut collect: Option<String> = None;
     let mut iter = args.iter();
 
     while let Some(raw) = iter.next() {
@@ -402,6 +454,9 @@ fn parse_forensics(args: &[String]) -> Result<CliAction, String> {
             "--telemetry-level" => {
                 telemetry_level = parse_telemetry_level(next_flag_value(flag, inline, &mut iter)?)?;
             }
+            "--collect" => {
+                collect = Some(next_flag_value(flag, inline, &mut iter)?.to_string());
+            }
             other => return Err(format!("unknown option '{other}' for forensics")),
         }
     }
@@ -411,6 +466,7 @@ fn parse_forensics(args: &[String]) -> Result<CliAction, String> {
         state_dir,
         workspace,
         telemetry_level,
+        collect,
     })
 }
 
@@ -530,6 +586,7 @@ fn parse_report(args: &[String]) -> Result<CliAction, String> {
     let mut markers = None;
     let mut annotations = None;
     let mut api_steps = None;
+    let mut placement_json = None;
     let mut context_json = None;
     let mut summary_title = None;
     let mut workspace = None;
@@ -561,6 +618,9 @@ fn parse_report(args: &[String]) -> Result<CliAction, String> {
             "--api-steps" => {
                 api_steps = Some(PathBuf::from(next_flag_value(flag, inline, &mut iter)?));
             }
+            "--placement-json" => {
+                placement_json = Some(PathBuf::from(next_flag_value(flag, inline, &mut iter)?));
+            }
             "--context-json" => {
                 context_json = Some(PathBuf::from(next_flag_value(flag, inline, &mut iter)?));
             }
@@ -589,6 +649,7 @@ fn parse_report(args: &[String]) -> Result<CliAction, String> {
         markers,
         annotations,
         api_steps,
+        placement_json,
         context_json,
         summary_title,
         workspace,
@@ -600,8 +661,10 @@ fn run_init(
     state_dir: &Path,
     workspace: Option<&Path>,
     telemetry_level: TelemetryLevel,
+    collect: Option<&str>,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let init = capture_init_state(workspace, telemetry_level, XRAY_VERSION)?;
+    let groups = resolve_collector_groups(telemetry_level, collect)?;
+    let init = capture_init_state_with_groups(workspace, telemetry_level, &groups, XRAY_VERSION)?;
     let init_path = state_dir.join("init.json");
     write_json_atomic(&init_path, &init)?;
 
@@ -624,6 +687,22 @@ fn run_init(
         has_ephemeral_mnt,
         kernel_release: &init.hardware.kernel_release,
         runner_worker_pid: init.runner_worker_pid,
+        cloud_provider: init
+            .local_placement
+            .as_ref()
+            .and_then(|p| p.cloud_provider.as_deref()),
+        runner_region: init
+            .local_placement
+            .as_ref()
+            .and_then(|p| p.region.as_deref()),
+        runner_zone: init
+            .local_placement
+            .as_ref()
+            .and_then(|p| p.availability_zone.as_deref()),
+        instance_type: init
+            .local_placement
+            .as_ref()
+            .and_then(|p| p.instance_type.as_deref()),
         init_path: init_path.to_string_lossy().into_owned(),
     };
     println!("{}", serde_json::to_string(&summary)?);
@@ -635,6 +714,7 @@ fn run_sample(
     interval_ms: u64,
     proc_interval_ms: u64,
     telemetry_level_override: Option<TelemetryLevel>,
+    collect: Option<&str>,
     watch_pid: Option<u32>,
     max_duration_ms: Option<u64>,
 ) -> Result<(), Box<dyn std::error::Error>> {
@@ -643,18 +723,28 @@ fn run_sample(
         load_init_state(&init_path)?
     } else {
         let fallback_level = telemetry_level_override.unwrap_or(TelemetryLevel::Standard);
-        let init = capture_init_state(None, fallback_level, XRAY_VERSION)?;
+        let fallback_groups = resolve_collector_groups(fallback_level, collect)?;
+        let init =
+            capture_init_state_with_groups(None, fallback_level, &fallback_groups, XRAY_VERSION)?;
         write_json_atomic(&init_path, &init)?;
         init
     };
 
     let telemetry_level = telemetry_level_override.unwrap_or(init_state.telemetry_level);
+    let telemetry_groups = if collect.is_some() {
+        resolve_collector_groups(telemetry_level, collect)?
+    } else if !init_state.telemetry_groups.is_empty() {
+        init_state.telemetry_groups.clone()
+    } else {
+        preset_groups(telemetry_level)
+    };
     let _output = run_sampler_daemon(&DaemonConfig {
         state_dir: state_dir.to_path_buf(),
         init_state,
         sample_interval_ms: interval_ms,
         proc_poll_interval_ms: proc_interval_ms,
         telemetry_level,
+        telemetry_groups,
         watch_pid,
         max_duration_ms,
     })?;
@@ -665,9 +755,21 @@ fn run_forensics(
     state_dir: &Path,
     workspace: Option<&Path>,
     telemetry_level: TelemetryLevel,
+    collect: Option<&str>,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    let groups = resolve_collector_groups(telemetry_level, collect)?;
+    let enable_ws = has_group(&groups, CollectorGroup::Workspace);
     let home = std::env::var_os("HOME").map(PathBuf::from);
-    let forensics = run_workspace_forensics(workspace, home.as_deref(), telemetry_level);
+    let tool_cache = std::env::var_os("RUNNER_TOOL_CACHE")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    let forensics = run_workspace_forensics_ext(
+        workspace,
+        home.as_deref(),
+        tool_cache.as_deref(),
+        telemetry_level,
+        enable_ws,
+    );
     let out_path = state_dir.join("forensics.json");
     write_json_atomic(&out_path, &forensics)?;
 
@@ -784,6 +886,11 @@ fn run_report(args: ReportArgs) -> Result<(), Box<dyn std::error::Error>> {
     };
     sampler_output.collector_meta.warnings.extend(warnings);
 
+    let eff_groups = if init.telemetry_groups.is_empty() {
+        preset_groups(init.telemetry_level)
+    } else {
+        init.telemetry_groups.clone()
+    };
     let forensics_path = args.state_dir.join("forensics.json");
     let forensics: Option<WorkspaceForensics> = if forensics_path.exists() {
         fs::read(&forensics_path)
@@ -791,14 +898,45 @@ fn run_report(args: ReportArgs) -> Result<(), Box<dyn std::error::Error>> {
             .and_then(|b| serde_json::from_slice(&b).ok())
     } else if args.run_forensics {
         let home = std::env::var_os("HOME").map(PathBuf::from);
-        Some(run_workspace_forensics(
+        let tool_cache = std::env::var_os("RUNNER_TOOL_CACHE")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from);
+        Some(run_workspace_forensics_ext(
             args.workspace.as_deref(),
             home.as_deref(),
+            tool_cache.as_deref(),
             init.telemetry_level,
+            has_group(&eff_groups, CollectorGroup::Workspace),
         ))
     } else {
         None
     };
+
+    let placement_hints: Option<PlacementHintsInput> = args.placement_json.as_ref().and_then(|p| {
+        fs::read(p)
+            .ok()
+            .and_then(|b| serde_json::from_slice::<PlacementHintsInput>(&b).ok())
+    });
+
+    let ws_for_tools = args.workspace.clone().or_else(|| {
+        std::env::var_os("GITHUB_WORKSPACE")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+    });
+    let runner_temp = std::env::var_os("RUNNER_TEMP")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    let empty_cache_dirs = Vec::new();
+    let cache_dirs_ref = forensics
+        .as_ref()
+        .map_or(empty_cache_dirs.as_slice(), |f| f.cache_dirs.as_slice());
+    let tool_traces = run_tool_traces(
+        ws_for_tools.as_deref(),
+        runner_temp.as_deref(),
+        &sampler_output.process_spans,
+        cache_dirs_ref,
+        has_group(&eff_groups, CollectorGroup::Tools),
+    );
 
     let api_steps: Option<ApiStepsInput> = if let Some(ref p) = args.api_steps {
         match fs::read(p).and_then(|b| {
@@ -859,6 +997,8 @@ fn run_report(args: ReportArgs) -> Result<(), Box<dyn std::error::Error>> {
         annotations,
         context,
         post_ended_at_utc,
+        placement_hints,
+        tool_traces,
     });
     let markdown = render_markdown_summary(&report, args.summary_title.as_deref());
 
@@ -935,6 +1075,20 @@ fn run_report(args: ReportArgs) -> Result<(), Box<dyn std::error::Error>> {
         top_bottleneck,
         findings_count: report.findings.len(),
         runner_provider: report.run_context.runner_provider.clone(),
+        cloud_provider: report
+            .placement
+            .as_ref()
+            .and_then(|p| p.cloud_provider.clone()),
+        runner_region: report.placement.as_ref().and_then(|p| p.region.clone()),
+        runner_zone: report
+            .placement
+            .as_ref()
+            .and_then(|p| p.availability_zone.clone()),
+        instance_type: report
+            .placement
+            .as_ref()
+            .and_then(|p| p.instance_type.clone()),
+        queue_wait_ms: report.run_context.queue_wait_ms,
     };
     println!("{}", serde_json::to_string(&summary)?);
     Ok(())
@@ -977,6 +1131,9 @@ fn fallback_sampler_output(started_at_ms: u64, samples: &[Sample1Hz]) -> Sampler
         step_windows: Vec::new(),
         process_spans: Vec::new(),
         mount_avail: Vec::new(),
+        cgroup_end: None,
+        network_health: None,
+        total_oom_kills: 0,
         collector_meta: CollectorMeta {
             sample_interval_ms: 1000,
             proc_poll_interval_ms: 250,
@@ -1016,6 +1173,15 @@ fn overlay_gha_env(ctx: &mut RunContextInput) {
         "BUILDJET_RUNNER_ID",
         "CIRRUS_RUNNER_ID",
     ];
+    const PROVIDER_REGION_KEYS: &[&str] = &[
+        "BLACKSMITH_REGION",
+        "RUNS_ON_AWS_REGION",
+        "RUNS_ON_INSTANCE_TYPE",
+        "WARPBUILD_REGION",
+        "NSC_REGION",
+        "DEPOT_REGION",
+        "UBICLOUD_REGION",
+    ];
     let fill = |slot: &mut Option<String>, key: &str| {
         if slot.is_none() {
             if let Ok(val) = std::env::var(key) {
@@ -1051,6 +1217,48 @@ fn overlay_gha_env(ctx: &mut RunContextInput) {
     for key in PROVIDER_ENV_KEYS {
         if std::env::var_os(key).is_some() && !ctx.provider_env_hints.iter().any(|h| h == key) {
             ctx.provider_env_hints.push((*key).to_string());
+        }
+    }
+    for key in PROVIDER_REGION_KEYS {
+        if let Ok(val) = std::env::var(key) {
+            let trimmed = val.trim();
+            if trimmed != "1"
+                && (2..=48).contains(&trimmed.len())
+                && trimmed.as_bytes()[0].is_ascii_alphanumeric()
+                && trimmed
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+            {
+                ctx.provider_region_hints
+                    .entry((*key).to_string())
+                    .or_insert_with(|| trimmed.to_string());
+            }
+        }
+    }
+    fill(&mut ctx.git_sha, "GITHUB_SHA");
+    fill(&mut ctx.git_base_ref, "GITHUB_BASE_REF");
+    fill(&mut ctx.git_head_ref, "GITHUB_HEAD_REF");
+    fill(&mut ctx.git_ref_type, "GITHUB_REF_TYPE");
+    fill(&mut ctx.workflow_ref, "GITHUB_WORKFLOW_REF");
+    if ctx.run_number.is_none() {
+        ctx.run_number = std::env::var("GITHUB_RUN_NUMBER")
+            .ok()
+            .and_then(|v| v.trim().parse().ok());
+    }
+    // Classify actor as `bot` vs `human` without retaining usernames.
+    if ctx.actor_kind.is_none() {
+        if let Ok(actor) = std::env::var("GITHUB_ACTOR") {
+            let low = actor.trim().to_ascii_lowercase();
+            if !low.is_empty() {
+                let kind = if low.ends_with("[bot]")
+                    || matches!(low.as_str(), "dependabot" | "renovate" | "github-actions")
+                {
+                    "bot"
+                } else {
+                    "human"
+                };
+                ctx.actor_kind = Some(kind.to_string());
+            }
         }
     }
 }
@@ -1116,6 +1324,7 @@ mod tests {
                 state_dir: PathBuf::from("/tmp/st"),
                 workspace: Some(PathBuf::from("/ws")),
                 telemetry_level: TelemetryLevel::Minimal,
+                collect: None,
             }
         );
 
@@ -1136,6 +1345,7 @@ mod tests {
                 interval_ms: 500,
                 proc_interval_ms: 125,
                 telemetry_level: None,
+                collect: None,
                 watch_pid: Some(42),
                 max_duration_ms: Some(3000),
             }
@@ -1153,6 +1363,7 @@ mod tests {
                 state_dir: PathBuf::from("/tmp/st"),
                 workspace: Some(PathBuf::from("/repo")),
                 telemetry_level: TelemetryLevel::Standard,
+                collect: None,
             }
         );
 
@@ -1184,6 +1395,7 @@ mod tests {
                 markers: Some(PathBuf::from("/tmp/m.jsonl")),
                 annotations: Some(PathBuf::from("/tmp/a.jsonl")),
                 api_steps: Some(PathBuf::from("/tmp/steps.json")),
+                placement_json: None,
                 context_json: Some(PathBuf::from("/tmp/ctx.json")),
                 summary_title: Some("My Title".to_string()),
                 workspace: Some(PathBuf::from("/repo")),

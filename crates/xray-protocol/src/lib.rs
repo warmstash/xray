@@ -7,13 +7,16 @@ pub mod state;
 pub const SCHEMA_VERSION: &str = "1.0";
 
 pub use schema::{
-    AmdahlBucket, AmdahlSummary, BottleneckBadge, CacheDirInfo, CollectorMeta, DiskDevSample,
-    DiskDevSummary, DiskTransport, FailureAutopsy, Finding, FindingSeverity, GitForensics,
-    HardwareFingerprint, MountInfo, MtimeForensics, NetIfaceSample, NetIfaceSummary, PhaseBucket,
-    ProcessSpan, RunContext, Sample1Hz, StepNameSource, StepSummary, StepWindowKind,
-    StorageTopology, TelemetryLevel, ToolRollup, WorkspaceForensics, XrayReport,
+    effective_groups, has_group, preset_groups, resolve_collector_groups, ActionRefInfo,
+    AmdahlBucket, AmdahlSummary, BottleneckBadge, CacheDirInfo, CargoTimingsSummary, CgroupLimits,
+    CollectorGroup, CollectorMeta, CompilerCacheStats, DiskDevSample, DiskDevSummary,
+    DiskTransport, FailureAutopsy, Finding, FindingSeverity, GitForensics, HardwareFingerprint,
+    LinkerSummary, MachinePlacement, MountInfo, MtimeForensics, NetIfaceSample, NetIfaceSummary,
+    NetworkHealthSummary, PassiveRttSample, PhaseBucket, ProcessSpan, RunContext, Sample1Hz,
+    StepNameSource, StepSummary, StepWindowKind, StorageTopology, TelemetryLevel, ToolRollup,
+    ToolTraces, TurboTraceSummary, WarmstashCacheHandoff, WorkspaceForensics, XrayReport,
 };
 pub use state::{
     AnnotationEntry, ApiStepRecord, ApiStepsInput, InitState, MountAvailEnd, PidIdentity,
-    RunContextInput, SamplerRunOutput, StageMarker, StepWindow,
+    PlacementHintsInput, RunContextInput, SamplerRunOutput, StageMarker, StepWindow,
 };

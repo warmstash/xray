@@ -21,8 +21,8 @@ const TOTAL_BUDGET_BYTES = 61_440;
 
 const entrypoints = [
   { entry: "src/pre.ts", outfile: "../dist/pre.js", maxBytes: 28_000 },
-  { entry: "src/main.ts", outfile: "../dist/main.js", maxBytes: 12_000 },
-  { entry: "src/post.ts", outfile: "../dist/post.js", maxBytes: 26_000 },
+  { entry: "src/main.ts", outfile: "../dist/main.js", maxBytes: 6_000 },
+  { entry: "src/post.ts", outfile: "../dist/post.js", maxBytes: 30_000 },
 ];
 
 async function build() {

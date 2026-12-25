@@ -17,22 +17,30 @@ use std::path::PathBuf;
 
 use thiserror::Error;
 use xray_protocol::{
-    AnnotationEntry, ApiStepsInput, InitState, RunContext, RunContextInput, Sample1Hz,
-    SamplerRunOutput, StageMarker, WorkspaceForensics, XrayReport, SCHEMA_VERSION,
+    has_group, preset_groups, AnnotationEntry, ApiStepsInput, CgroupLimits, CollectorGroup,
+    InitState, PlacementHintsInput, RunContext, RunContextInput, Sample1Hz, SamplerRunOutput,
+    StageMarker, ToolTraces, WorkspaceForensics, XrayReport, SCHEMA_VERSION,
 };
 
 pub use badges::{badge_display_label, classify_bottleneck_badge};
 pub use buckets::{bucket_display_label, bucket_stage_code, classify_step_bucket, compute_amdahl};
 pub use diff::{diff_reports, render_diff_markdown, ReportDiff, StepDiff};
-pub use forensics::{reconcile_forensics_with_steps, run_workspace_forensics};
+pub use forensics::{
+    reconcile_forensics_with_steps, run_tool_traces, run_workspace_forensics,
+    run_workspace_forensics_ext,
+};
 pub use html::render_html_report;
 pub use markdown::render_markdown_summary;
-pub use providers::{detect_runner_provider, ProviderDetectInput, RunnerProviderDetection};
+pub use providers::{
+    detect_runner_provider, infer_cloud_from_asn, resolve_machine_placement, PlacementResolveInput,
+    ProviderDetectInput, RunnerProviderDetection,
+};
 pub use rules::evaluate_findings;
 pub use skus::{lookup_sku_info, SkuReference};
 pub use steps::{
     aggregate_disk_devices, aggregate_net_interfaces, align_and_rollup_steps,
-    compute_failure_autopsy, parse_rfc3339_utc_ms, reconcile_spans_and_build_tool_rollups,
+    build_action_inventory, build_linker_summary, compute_failure_autopsy,
+    compute_failure_autopsy_ext, parse_rfc3339_utc_ms, reconcile_spans_and_build_tool_rollups,
     AlignStepsInput,
 };
 
@@ -61,6 +69,8 @@ pub struct BuildReportInput {
     pub annotations: BTreeMap<String, String>,
     pub context: RunContextInput,
     pub post_ended_at_utc: Option<String>,
+    pub placement_hints: Option<PlacementHintsInput>,
+    pub tool_traces: Option<ToolTraces>,
 }
 
 const MAX_ANNOTATIONS: usize = 64;
@@ -194,13 +204,31 @@ pub fn parse_markers_text(text: &str) -> Vec<StageMarker> {
 /// Assembles a complete canonical `XrayReport` (step alignment, Amdahl, forensics reconcile, rules).
 #[must_use]
 pub fn build_report(input: BuildReportInput) -> XrayReport {
+    let effective_groups = if input.init.telemetry_groups.is_empty() {
+        preset_groups(input.init.telemetry_level)
+    } else {
+        input.init.telemetry_groups.clone()
+    };
+    let enable_placement = has_group(&effective_groups, CollectorGroup::Placement);
+    let enable_github = has_group(&effective_groups, CollectorGroup::Github);
+    let enable_processes = has_group(&effective_groups, CollectorGroup::Processes);
+    let enable_network = has_group(&effective_groups, CollectorGroup::Network);
+
     let mut storage = input.init.storage;
     for end in &input.sampler_output.mount_avail {
         if let Some(m) = storage.mounts.iter_mut().find(|m| m.path == end.path) {
             m.min_avail_mib = m.min_avail_mib.min(end.min_avail_mib);
             m.end_avail_mib = end.end_avail_mib;
+            if let Some(min_i) = end.min_avail_inodes {
+                m.min_avail_inodes = Some(m.min_avail_inodes.map_or(min_i, |cur| cur.min(min_i)));
+            }
+            if end.end_avail_inodes.is_some() {
+                m.end_avail_inodes = end.end_avail_inodes;
+            }
         }
     }
+
+    let cgroup = merge_cgroup_limits(input.init.cgroup, input.sampler_output.cgroup_end);
 
     let started_ms = input.sampler_output.started_at_ms;
     let ended_ms = input.sampler_output.ended_at_ms.max(started_ms);
@@ -224,7 +252,23 @@ pub fn build_report(input: BuildReportInput) -> XrayReport {
 
     let mut process_spans = input.sampler_output.process_spans;
     let tool_rollups = reconcile_spans_and_build_tool_rollups(&mut process_spans, &steps);
-    let failure_autopsy = compute_failure_autopsy(&steps, &input.samples);
+    let linker_summary = if enable_processes {
+        build_linker_summary(&process_spans)
+    } else {
+        None
+    };
+    let action_inventory = if enable_processes {
+        build_action_inventory(&input.sampler_output.step_windows)
+    } else {
+        Vec::new()
+    };
+    let failure_autopsy = compute_failure_autopsy_ext(
+        &steps,
+        &input.samples,
+        input.sampler_output.total_oom_kills,
+        cgroup.as_ref(),
+        &storage.mounts,
+    );
     let amdahl = compute_amdahl(&steps, job_duration_ms);
 
     let mut forensics = input.forensics;
@@ -273,6 +317,109 @@ pub fn build_report(input: BuildReportInput) -> XrayReport {
             (None, None, Vec::new())
         };
 
+    let mut hardware = input.init.hardware;
+    let placement = if enable_placement {
+        let p = resolve_machine_placement(&PlacementResolveInput {
+            annotations: &input.annotations,
+            placement_hints: input.placement_hints.as_ref(),
+            local_placement: input.init.local_placement.as_ref(),
+            provider_region_hints: &input.context.provider_region_hints,
+            runner_labels: &runner_labels,
+            runner_provider: runner_provider.as_deref(),
+            hardware: &hardware,
+        });
+        if let Some(ref pl) = p {
+            if hardware.region_hint.is_none() {
+                hardware.region_hint.clone_from(&pl.region);
+            }
+            if hardware.asn_hint.is_none() {
+                hardware.asn_hint = pl.asn;
+            }
+        }
+        p
+    } else {
+        None
+    };
+
+    let network_health = if enable_network {
+        let mut nh = input.sampler_output.network_health;
+        if let Some(hints) = input.placement_hints.as_ref() {
+            if !hints.passive_rtts.is_empty() {
+                let target = nh.get_or_insert_with(Default::default);
+                target.passive_rtts.clone_from(&hints.passive_rtts);
+            }
+        }
+        nh
+    } else {
+        None
+    };
+
+    // Extract queue wait, setup overhead, and critical-path metrics from the single Jobs API response.
+    let (
+        job_id,
+        job_html_url,
+        runner_id,
+        runner_group_id,
+        queue_wait_ms,
+        setup_job_ms,
+        workflow_job_count,
+        workflow_failed_jobs,
+        workflow_critical_path_share,
+    ) = if enable_github {
+        if let Some(api) = input.api_steps.as_ref() {
+            let created_ms = api.created_at.as_deref().and_then(parse_rfc3339_utc_ms);
+            let started_api_ms = api.started_at.as_deref().and_then(parse_rfc3339_utc_ms);
+            let queue_wait = match (created_ms, started_api_ms) {
+                (Some(c), Some(s)) if s >= c => Some(s - c),
+                _ => None,
+            };
+            let setup_ms = api
+                .steps
+                .iter()
+                .find(|s| s.name.eq_ignore_ascii_case("Set up job"))
+                .and_then(|s| s.started_at.as_deref().and_then(parse_rfc3339_utc_ms))
+                .and_then(|s_ms| {
+                    (input.init.pre_started_at_ms >= s_ms)
+                        .then_some(input.init.pre_started_at_ms - s_ms)
+                });
+            let crit_share = match (api.workflow_earliest_start_ms, api.workflow_latest_end_ms) {
+                (Some(e), Some(l)) if l > e => {
+                    let wf_span = l - e;
+                    Some(
+                        ((job_duration_ms as f64 / wf_span as f64).clamp(0.0, 1.0) * 1000.0)
+                            .round()
+                            / 1000.0,
+                    )
+                }
+                _ => None,
+            };
+            (
+                api.job_id,
+                api.job_html_url.clone(),
+                api.runner_id,
+                api.runner_group_id,
+                queue_wait,
+                setup_ms,
+                api.workflow_job_count,
+                api.workflow_failed_jobs,
+                crit_share,
+            )
+        } else {
+            (None, None, None, None, None, None, None, None, None)
+        }
+    } else {
+        (None, None, None, None, None, None, None, None, None)
+    };
+
+    let git_sha = input
+        .context
+        .git_sha
+        .or_else(|| input.api_steps.as_ref().and_then(|a| a.head_sha.clone()));
+    let git_head_ref = input
+        .context
+        .git_head_ref
+        .or_else(|| input.api_steps.as_ref().and_then(|a| a.head_branch.clone()));
+
     let job_name = input
         .context
         .job_name
@@ -282,6 +429,7 @@ pub fn build_report(input: BuildReportInput) -> XrayReport {
         schema_version: SCHEMA_VERSION.to_string(),
         xray_version: input.init.xray_version,
         telemetry_level: input.init.telemetry_level,
+        telemetry_groups: input.init.telemetry_groups,
         run_context: RunContext {
             repository: input.context.repository,
             repository_id: None,
@@ -303,12 +451,32 @@ pub fn build_report(input: BuildReportInput) -> XrayReport {
             runner_provider,
             runner_provider_confidence,
             runner_provider_evidence,
+            git_sha,
+            git_base_ref: input.context.git_base_ref,
+            git_head_ref,
+            git_ref_type: input.context.git_ref_type,
+            workflow_ref: input.context.workflow_ref,
+            run_number: input.context.run_number,
+            actor_kind: input.context.actor_kind,
+            job_id,
+            job_html_url,
+            runner_id,
+            runner_group_id,
+            queue_wait_ms,
+            setup_job_ms,
+            workflow_job_count,
+            workflow_failed_jobs,
+            workflow_critical_path_share,
+            repository_visibility: input.context.repository_visibility,
+            action_inventory,
             step_name_source,
             pre_started_at_utc: input.init.pre_started_at_utc,
             post_ended_at_utc: input.post_ended_at_utc,
             job_duration_ms,
         },
-        hardware: input.init.hardware,
+        hardware,
+        placement,
+        cgroup,
         storage,
         samples: input.samples,
         steps,
@@ -316,6 +484,9 @@ pub fn build_report(input: BuildReportInput) -> XrayReport {
         workspace_forensics: forensics,
         amdahl: Some(amdahl),
         tool_rollups,
+        linker_summary,
+        network_health,
+        tool_traces: input.tool_traces,
         failure_autopsy,
         disk_devices,
         net_interfaces,
@@ -326,4 +497,46 @@ pub fn build_report(input: BuildReportInput) -> XrayReport {
 
     report.findings = evaluate_findings(&report);
     report
+}
+
+fn merge_cgroup_limits(
+    start: Option<CgroupLimits>,
+    end: Option<CgroupLimits>,
+) -> Option<CgroupLimits> {
+    match (start, end) {
+        (None, None) => None,
+        (Some(s), None) => Some(s),
+        (None, Some(e)) => Some(e),
+        (Some(s), Some(e)) => Some(CgroupLimits {
+            version: e.version.max(s.version),
+            in_container: s.in_container || e.in_container,
+            cpu_quota_cores: e.cpu_quota_cores.or(s.cpu_quota_cores),
+            mem_limit_mib: e.mem_limit_mib.or(s.mem_limit_mib),
+            cpu_throttled_periods: match (s.cpu_throttled_periods, e.cpu_throttled_periods) {
+                (Some(a), Some(b)) => Some(b.saturating_sub(a)),
+                (None, x) | (x, None) => x,
+            },
+            cpu_throttled_ms: match (s.cpu_throttled_ms, e.cpu_throttled_ms) {
+                (Some(a), Some(b)) => Some(b.saturating_sub(a)),
+                (None, x) | (x, None) => x,
+            },
+            mem_peak_mib: e.mem_peak_mib.or(s.mem_peak_mib),
+            mem_oom_events: match (s.mem_oom_events, e.mem_oom_events) {
+                (Some(a), Some(b)) => Some(b.saturating_sub(a)),
+                (None, x) | (x, None) => x,
+            },
+            mem_oom_kill_events: match (s.mem_oom_kill_events, e.mem_oom_kill_events) {
+                (Some(a), Some(b)) => Some(b.saturating_sub(a)),
+                (None, x) | (x, None) => x,
+            },
+            mem_high_events: match (s.mem_high_events, e.mem_high_events) {
+                (Some(a), Some(b)) => Some(b.saturating_sub(a)),
+                (None, x) | (x, None) => x,
+            },
+            mem_max_events: match (s.mem_max_events, e.mem_max_events) {
+                (Some(a), Some(b)) => Some(b.saturating_sub(a)),
+                (None, x) | (x, None) => x,
+            },
+        }),
+    }
 }

@@ -1,9 +1,12 @@
 //! On-disk handoff state structs shared between `xray init`, `xray sample`, and later phases.
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 
 use crate::schema::{
-    CollectorMeta, HardwareFingerprint, ProcessSpan, StepWindowKind, StorageTopology,
+    CgroupLimits, CollectorGroup, CollectorMeta, HardwareFingerprint, MachinePlacement,
+    NetworkHealthSummary, PassiveRttSample, ProcessSpan, StepWindowKind, StorageTopology,
     TelemetryLevel,
 };
 
@@ -21,6 +24,8 @@ pub struct InitState {
     pub xray_version: String,
     #[serde(default)]
     pub telemetry_level: TelemetryLevel,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub telemetry_groups: Vec<CollectorGroup>,
     pub pre_started_at_utc: String,
     pub pre_started_at_ms: u64,
     #[serde(default)]
@@ -28,6 +33,10 @@ pub struct InitState {
     #[serde(default)]
     pub excluded_pids: Vec<PidIdentity>,
     pub hardware: HardwareFingerprint,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cgroup: Option<CgroupLimits>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_placement: Option<MachinePlacement>,
     pub storage: StorageTopology,
 }
 
@@ -40,6 +49,8 @@ pub struct StepWindow {
     pub label: String,
     #[serde(default)]
     pub action_slug: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action_ref: Option<String>,
     pub kind: StepWindowKind,
     pub start_ms: u64,
     #[serde(default)]
@@ -54,6 +65,10 @@ pub struct MountAvailEnd {
     pub path: String,
     pub min_avail_mib: u64,
     pub end_avail_mib: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_avail_inodes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end_avail_inodes: Option<u64>,
 }
 
 /// Output of `xray sample`, written atomically to `<state_dir>/sampler-meta.json`.
@@ -68,6 +83,12 @@ pub struct SamplerRunOutput {
     pub process_spans: Vec<ProcessSpan>,
     #[serde(default)]
     pub mount_avail: Vec<MountAvailEnd>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cgroup_end: Option<CgroupLimits>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network_health: Option<NetworkHealthSummary>,
+    #[serde(default)]
+    pub total_oom_kills: u64,
     pub collector_meta: CollectorMeta,
 }
 
@@ -95,12 +116,51 @@ pub struct ApiStepRecord {
 pub struct ApiStepsInput {
     #[serde(default)]
     pub job_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub job_id: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub job_html_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runner_id: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runner_group_id: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head_sha: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head_branch: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workflow_job_count: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workflow_failed_jobs: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workflow_earliest_start_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workflow_latest_end_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub runner_labels: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub runner_group: Option<String>,
     #[serde(default)]
     pub steps: Vec<ApiStepRecord>,
+}
+
+/// Optional placement hints written by the Node wrapper (`--placement-json`).
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlacementHintsInput {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub imds: Option<MachinePlacement>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cdn_cf_colo: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cdn_asn: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cdn_country: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub passive_rtts: Vec<PassiveRttSample>,
 }
 
 /// Optional intra-step marker written by `xray mark <LABEL>` to split monolithic `run:` steps.
@@ -161,6 +221,24 @@ pub struct RunContextInput {
     pub runner_provider_evidence: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub provider_env_hints: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub provider_region_hints: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git_sha: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git_base_ref: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git_head_ref: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git_ref_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workflow_ref: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_number: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actor_kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repository_visibility: Option<String>,
 }
 
 #[cfg(test)]
@@ -202,6 +280,17 @@ mod tests {
             psi_available: true,
             region_hint: None,
             asn_hint: None,
+            dmi_chassis_asset_tag: None,
+            dmi_board_vendor: None,
+            cpu_isa_flags: Vec::new(),
+            cpu_l2_cache_kib: None,
+            cpu_l3_cache_kib: None,
+            numa_nodes: None,
+            smt_active: None,
+            cpu_max_mhz: None,
+            cpu_cur_mhz: None,
+            in_container: false,
+            kernel_cloud_flavor: None,
         }
     }
 
@@ -221,6 +310,13 @@ mod tests {
                 end_avail_mib: 50_110,
                 rotational: Some(false),
                 scheduler: Some("mq-deadline".to_string()),
+                mount_options: Vec::new(),
+                block_model: None,
+                queue_nr_requests: None,
+                inodes_total: None,
+                start_avail_inodes: None,
+                min_avail_inodes: None,
+                end_avail_inodes: None,
             }],
             workspace_mount_path: Some("/".to_string()),
             workspace_dev_id: Some(2049),
@@ -241,6 +337,7 @@ mod tests {
             schema_version: SCHEMA_VERSION.to_string(),
             xray_version: "0.1.0".to_string(),
             telemetry_level: TelemetryLevel::Standard,
+            telemetry_groups: Vec::new(),
             run_context: RunContext {
                 repository: Some("owner/repo".to_string()),
                 repository_id: None,
@@ -262,12 +359,32 @@ mod tests {
                 runner_provider: Some("github-hosted".to_string()),
                 runner_provider_confidence: Some("high".to_string()),
                 runner_provider_evidence: vec!["label:ubuntu-24.04".to_string()],
+                git_sha: None,
+                git_base_ref: None,
+                git_head_ref: None,
+                git_ref_type: None,
+                workflow_ref: None,
+                run_number: None,
+                actor_kind: None,
+                job_id: None,
+                job_html_url: None,
+                runner_id: None,
+                runner_group_id: None,
+                queue_wait_ms: None,
+                setup_job_ms: None,
+                workflow_job_count: None,
+                workflow_failed_jobs: None,
+                workflow_critical_path_share: None,
+                repository_visibility: None,
+                action_inventory: Vec::new(),
                 step_name_source: StepNameSource::GithubApi,
                 pre_started_at_utc: "2026-12-19T12:00:00.120Z".to_string(),
                 post_ended_at_utc: Some("2026-12-19T12:04:12.840Z".to_string()),
                 job_duration_ms: 252_720,
             },
             hardware: sample_hardware(),
+            placement: None,
+            cgroup: None,
             storage: sample_storage(),
             samples: vec![Sample1Hz {
                 t_ms: 1000,
@@ -306,12 +423,32 @@ mod tests {
                     read_ops: 310,
                     write_ops: 620,
                     io_ms: 345,
+                    read_ms: 0,
+                    write_ms: 0,
                 }],
                 net_ifaces: vec![NetIfaceSample {
                     iface: "eth0".to_string(),
                     rx_kib: 8120,
                     tx_kib: 410,
                 }],
+                procs_running: None,
+                procs_blocked: None,
+                ctxt_per_s: None,
+                forks_per_s: None,
+                oom_kills_delta: None,
+                pswpin_per_s: None,
+                pswpout_per_s: None,
+                pgmajfault_per_s: None,
+                allocstall_delta: None,
+                fd_allocated: None,
+                fd_max: None,
+                cgroup_throttled_ms_delta: None,
+                cgroup_mem_current_mib: None,
+                tcp_retrans_delta: None,
+                tcp_out_segs_delta: None,
+                tcp_in_errs_delta: None,
+                sockets_used: None,
+                tcp_inuse: None,
             }],
             steps: vec![StepSummary {
                 index: 4,
@@ -358,6 +495,8 @@ mod tests {
                     read_ops: 310,
                     write_ops: 620,
                     io_ms: 345,
+                    avg_read_ms: None,
+                    avg_write_ms: None,
                 }],
                 disk_space_delta_mib: 120,
                 peak_disk_space_delta_mib: 150,
@@ -388,6 +527,7 @@ mod tests {
                 read_mib: 38.0,
                 write_mib: 4.2,
                 truncated: false,
+                threads: None,
             }],
             workspace_forensics: Some(WorkspaceForensics {
                 scanned: true,
@@ -399,6 +539,10 @@ mod tests {
                     commit_count_capped: Some(1001),
                     fetch_depth_zero_suspected: true,
                     checkout_step_ms: Some(24_100),
+                    pack_bytes: None,
+                    lfs_bytes: None,
+                    has_submodules: false,
+                    tracked_file_count: None,
                 }),
                 mtime: Some(MtimeForensics {
                     files_sampled: 500,
@@ -414,6 +558,8 @@ mod tests {
                     file_count: 1,
                     truncated: false,
                 }],
+                stack_tags: Vec::new(),
+                tool_cache_versions: Vec::new(),
             }),
             amdahl: Some(AmdahlSummary {
                 total_wall_ms: 252_720,
@@ -438,6 +584,9 @@ mod tests {
                 }],
             }),
             tool_rollups: Vec::new(),
+            linker_summary: None,
+            network_health: None,
+            tool_traces: None,
             failure_autopsy: None,
             disk_devices: vec![DiskDevSummary {
                 device: "nvme0n1".to_string(),
@@ -447,6 +596,8 @@ mod tests {
                 read_ops: 310,
                 write_ops: 620,
                 io_ms: 345,
+                avg_read_ms: None,
+                avg_write_ms: None,
             }],
             net_interfaces: vec![NetIfaceSummary {
                 iface: "eth0".to_string(),
@@ -558,6 +709,7 @@ mod tests {
             schema_version: SCHEMA_VERSION.to_string(),
             xray_version: "0.1.0".to_string(),
             telemetry_level: TelemetryLevel::Minimal,
+            telemetry_groups: Vec::new(),
             pre_started_at_utc: "2026-12-19T12:00:00.000Z".to_string(),
             pre_started_at_ms: 1_766_145_600_000,
             runner_worker_pid: Some(1234),
@@ -566,6 +718,8 @@ mod tests {
                 start_time_ticks: 99_100,
             }],
             hardware: sample_hardware(),
+            cgroup: None,
+            local_placement: None,
             storage: sample_storage(),
         };
         let init_json = serde_json::to_string(&init).unwrap();
@@ -582,6 +736,7 @@ mod tests {
                 start_time_ticks: 100_000,
                 label: "actions/checkout".to_string(),
                 action_slug: Some("actions/checkout".to_string()),
+                action_ref: None,
                 kind: StepWindowKind::JsAction,
                 start_ms: 100,
                 end_ms: Some(5200),
@@ -592,7 +747,12 @@ mod tests {
                 path: "/".to_string(),
                 min_avail_mib: 40_000,
                 end_avail_mib: 40_100,
+                min_avail_inodes: None,
+                end_avail_inodes: None,
             }],
+            cgroup_end: None,
+            network_health: None,
+            total_oom_kills: 0,
             collector_meta: CollectorMeta {
                 sample_interval_ms: 1000,
                 proc_poll_interval_ms: 250,
@@ -628,6 +788,7 @@ mod tests {
                 started_at: Some("2025-12-19T12:00:01.000Z".to_string()),
                 completed_at: Some("2025-12-19T12:00:10.000Z".to_string()),
             }],
+            ..ApiStepsInput::default()
         };
         let encoded = serde_json::to_string(&api_steps).unwrap();
         let decoded: ApiStepsInput = serde_json::from_str(&encoded).unwrap();
@@ -654,6 +815,7 @@ mod tests {
             runner_provider_confidence: Some("high".to_string()),
             runner_provider_evidence: vec!["env:RUNNER_ENVIRONMENT=github-hosted".to_string()],
             provider_env_hints: vec!["BLACKSMITH_ENV".to_string()],
+            ..RunContextInput::default()
         };
         let ctx_json = serde_json::to_string(&ctx).unwrap();
         let ctx_decoded: RunContextInput = serde_json::from_str(&ctx_json).unwrap();

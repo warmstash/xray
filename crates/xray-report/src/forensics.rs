@@ -13,8 +13,9 @@ use std::thread;
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use xray_protocol::{
-    CacheDirInfo, GitForensics, MtimeForensics, PhaseBucket, StepSummary, TelemetryLevel,
-    WorkspaceForensics,
+    CacheDirInfo, CargoTimingsSummary, CompilerCacheStats, GitForensics, MtimeForensics,
+    PhaseBucket, ProcessSpan, StepSummary, TelemetryLevel, ToolTraces, TurboTraceSummary,
+    WarmstashCacheHandoff, WorkspaceForensics,
 };
 
 const GLOBAL_BUDGET: Duration = Duration::from_millis(100);
@@ -26,7 +27,7 @@ const MAX_MTIME_SAMPLES: usize = 500;
 const MAX_CACHE_ENTRIES: usize = 5_000;
 const ESLINTCACHE_MAX_DEPTH: usize = 3;
 
-/// Runs bounded read-only forensics on `workspace` and `home`.
+/// Runs bounded read-only forensics on `workspace`, `home`, and optional `tool_cache`.
 ///
 /// Always skips immediately in `TelemetryLevel::Minimal` or when `workspace` is absent.
 #[must_use]
@@ -35,7 +36,25 @@ pub fn run_workspace_forensics(
     home: Option<&Path>,
     telemetry_level: TelemetryLevel,
 ) -> WorkspaceForensics {
-    if telemetry_level == TelemetryLevel::Minimal {
+    run_workspace_forensics_ext(
+        workspace,
+        home,
+        None,
+        telemetry_level,
+        telemetry_level != TelemetryLevel::Minimal && telemetry_level != TelemetryLevel::Lite,
+    )
+}
+
+/// Runs bounded read-only forensics with explicit group gate and optional `$RUNNER_TOOL_CACHE`.
+#[must_use]
+pub fn run_workspace_forensics_ext(
+    workspace: Option<&Path>,
+    home: Option<&Path>,
+    tool_cache: Option<&Path>,
+    telemetry_level: TelemetryLevel,
+    enable_workspace: bool,
+) -> WorkspaceForensics {
+    if telemetry_level == TelemetryLevel::Minimal || !enable_workspace {
         return WorkspaceForensics {
             scanned: false,
             scan_duration_ms: 0,
@@ -43,6 +62,8 @@ pub fn run_workspace_forensics(
             git: None,
             mtime: None,
             cache_dirs: Vec::new(),
+            stack_tags: Vec::new(),
+            tool_cache_versions: Vec::new(),
         };
     }
 
@@ -54,6 +75,8 @@ pub fn run_workspace_forensics(
             git: None,
             mtime: None,
             cache_dirs: Vec::new(),
+            stack_tags: Vec::new(),
+            tool_cache_versions: Vec::new(),
         };
     };
 
@@ -61,20 +84,20 @@ pub fn run_workspace_forensics(
     let global_deadline = start + GLOBAL_BUDGET;
     let mut truncated = false;
 
-    let (git, mtime) = if let Some(repo_root) = find_git_repo_root(ws) {
+    let (mut git, mtime, tracked_count) = if let Some(repo_root) = find_git_repo_root(ws) {
         let (git_info, git_trunc) = probe_git_depth(&repo_root, start, global_deadline);
         truncated |= git_trunc;
 
         let remaining_ms = global_deadline.saturating_duration_since(Instant::now());
-        let (mtime_info, mtime_trunc) = if remaining_ms.is_zero() {
+        let (mtime_info, tracked, mtime_trunc) = if remaining_ms.is_zero() {
             truncated = true;
-            (None, true)
+            (None, None, true)
         } else {
             let ls_deadline = (Instant::now() + GIT_LS_FILES_BUDGET).min(global_deadline);
             probe_mtime_uniformity(&repo_root, ls_deadline)
         };
         truncated |= mtime_trunc;
-        (Some(git_info), mtime_info)
+        (Some(git_info), mtime_info, tracked)
     } else {
         (
             Some(GitForensics {
@@ -83,11 +106,21 @@ pub fn run_workspace_forensics(
                 commit_count_capped: None,
                 fetch_depth_zero_suspected: false,
                 checkout_step_ms: None,
+                pack_bytes: None,
+                lfs_bytes: None,
+                has_submodules: false,
+                tracked_file_count: None,
             }),
+            None,
             None,
         )
     };
+    if let (Some(ref mut g), Some(cnt)) = (&mut git, tracked_count) {
+        g.tracked_file_count = Some(cnt);
+    }
 
+    let stack_tags = detect_stack_tags(ws);
+    let tool_cache_versions = scan_tool_cache_versions(tool_cache);
     let cache_deadline = (Instant::now() + CACHE_WALK_BUDGET).min(global_deadline);
     let (cache_dirs, cache_trunc) = probe_cache_dirs(ws, home, cache_deadline);
     truncated |= cache_trunc;
@@ -99,6 +132,8 @@ pub fn run_workspace_forensics(
         git,
         mtime,
         cache_dirs,
+        stack_tags,
+        tool_cache_versions,
     }
 }
 
@@ -196,6 +231,10 @@ fn probe_git_depth(
     start: Instant,
     global_deadline: Instant,
 ) -> (GitForensics, bool) {
+    let dot_git = repo_root.join(".git");
+    let pack_bytes = sum_dir_shallow_bytes(&dot_git.join("objects/pack"), 256);
+    let lfs_bytes = sum_dir_shallow_bytes(&dot_git.join("lfs"), 256);
+    let has_submodules = repo_root.join(".gitmodules").exists();
     let is_shallow = is_git_shallow(repo_root);
     if is_shallow {
         return (
@@ -205,6 +244,10 @@ fn probe_git_depth(
                 commit_count_capped: None,
                 fetch_depth_zero_suspected: false,
                 checkout_step_ms: None,
+                pack_bytes,
+                lfs_bytes,
+                has_submodules,
+                tracked_file_count: None,
             },
             false,
         );
@@ -229,21 +272,46 @@ fn probe_git_depth(
             commit_count_capped,
             fetch_depth_zero_suspected: false,
             checkout_step_ms: None,
+            pack_bytes,
+            lfs_bytes,
+            has_submodules,
+            tracked_file_count: None,
         },
         timed_out || cap_hit,
     )
 }
 
-fn probe_mtime_uniformity(repo_root: &Path, deadline: Instant) -> (Option<MtimeForensics>, bool) {
+fn sum_dir_shallow_bytes(dir: &Path, max_entries: usize) -> Option<u64> {
+    if !dir.is_dir() {
+        return None;
+    }
+    let mut total = 0u64;
+    let Ok(entries) = fs::read_dir(dir) else {
+        return None;
+    };
+    for entry in entries.flatten().take(max_entries) {
+        if let Ok(meta) = fs::symlink_metadata(entry.path()) {
+            if meta.file_type().is_file() {
+                total = total.saturating_add(meta.len());
+            }
+        }
+    }
+    Some(total)
+}
+
+fn probe_mtime_uniformity(
+    repo_root: &Path,
+    deadline: Instant,
+) -> (Option<MtimeForensics>, Option<u64>, bool) {
     let timeout = deadline.saturating_duration_since(Instant::now());
     if timeout.is_zero() {
-        return (None, true);
+        return (None, None, true);
     }
 
     let (maybe_bytes, timed_out, cap_hit) =
         run_git_bounded(repo_root, &["ls-files", "-z"], MAX_LS_FILES_BYTES, timeout);
     let Some(bytes) = maybe_bytes else {
-        return (None, timed_out || cap_hit);
+        return (None, None, timed_out || cap_hit);
     };
 
     let paths: Vec<&[u8]> = bytes
@@ -251,8 +319,9 @@ fn probe_mtime_uniformity(repo_root: &Path, deadline: Instant) -> (Option<MtimeF
         .filter(|seg| !seg.is_empty())
         .collect();
     if paths.is_empty() {
-        return (None, timed_out || cap_hit);
+        return (None, Some(0), timed_out || cap_hit);
     }
+    let tracked_count = paths.len() as u64;
 
     let step = (paths.len() as f64 / MAX_MTIME_SAMPLES as f64).max(1.0);
     let mut mtimes = Vec::with_capacity(paths.len().min(MAX_MTIME_SAMPLES));
@@ -289,7 +358,11 @@ fn probe_mtime_uniformity(repo_root: &Path, deadline: Instant) -> (Option<MtimeF
     }
 
     if mtimes.is_empty() {
-        return (None, timed_out || cap_hit || hit_deadline);
+        return (
+            None,
+            Some(tracked_count),
+            timed_out || cap_hit || hit_deadline,
+        );
     }
 
     mtimes.sort_unstable();
@@ -301,6 +374,7 @@ fn probe_mtime_uniformity(repo_root: &Path, deadline: Instant) -> (Option<MtimeF
             fraction_within_5s: fraction,
             uniform_reset_detected: false,
         }),
+        Some(tracked_count),
         timed_out || cap_hit || hit_deadline,
     )
 }
@@ -425,12 +499,25 @@ fn probe_cache_dirs(
     let mut targets: Vec<(PathBuf, &'static str, &'static str)> = vec![
         (workspace.join(".next/cache"), ".next/cache", "next_cache"),
         (workspace.join(".turbo"), ".turbo", "turbo_cache"),
+        (workspace.join(".nx/cache"), ".nx/cache", "nx_cache"),
         (workspace.join("target"), "target", "cargo_target"),
         (workspace.join("build"), "build", "cmake_build"),
         (
             workspace.join("node_modules/.cache"),
             "node_modules/.cache",
             "node_modules_cache",
+        ),
+        (workspace.join(".mypy_cache"), ".mypy_cache", "mypy_cache"),
+        (workspace.join(".ruff_cache"), ".ruff_cache", "ruff_cache"),
+        (
+            workspace.join(".pytest_cache"),
+            ".pytest_cache",
+            "pytest_cache",
+        ),
+        (
+            workspace.join("tsconfig.tsbuildinfo"),
+            "tsconfig.tsbuildinfo",
+            "tsbuildinfo",
         ),
     ];
 
@@ -451,6 +538,33 @@ fn probe_cache_dirs(
             home_dir.join(".cache/go-build"),
             "~/.cache/go-build",
             "go_build_cache",
+        ));
+        targets.push((home_dir.join(".cache/uv"), "~/.cache/uv", "uv_cache"));
+        targets.push((home_dir.join(".cache/pip"), "~/.cache/pip", "pip_cache"));
+        targets.push((
+            home_dir.join(".gradle/caches"),
+            "~/.gradle/caches",
+            "gradle_cache",
+        ));
+        targets.push((
+            home_dir.join(".m2/repository"),
+            "~/.m2/repository",
+            "maven_repo",
+        ));
+        targets.push((
+            home_dir.join(".cache/bazel"),
+            "~/.cache/bazel",
+            "bazel_cache",
+        ));
+        targets.push((
+            home_dir.join(".bun/install/cache"),
+            "~/.bun/install/cache",
+            "bun_cache",
+        ));
+        targets.push((
+            home_dir.join(".cache/ms-playwright"),
+            "~/.cache/ms-playwright",
+            "playwright_cache",
         ));
     }
 
@@ -583,4 +697,334 @@ fn walk_dir_bounded(
     }
 
     (bytes, file_count, truncated)
+}
+
+fn detect_stack_tags(workspace: &Path) -> Vec<String> {
+    const MARKERS: &[(&str, &str)] = &[
+        ("Cargo.lock", "rust"),
+        ("pnpm-lock.yaml", "pnpm"),
+        ("package-lock.json", "npm"),
+        ("yarn.lock", "yarn"),
+        ("bun.lock", "bun"),
+        ("bun.lockb", "bun"),
+        ("uv.lock", "uv"),
+        ("poetry.lock", "poetry"),
+        ("pyproject.toml", "python"),
+        ("go.sum", "go"),
+        ("CMakeLists.txt", "cmake"),
+        ("Dockerfile", "docker"),
+        ("turbo.json", "turborepo"),
+        ("nx.json", "nx"),
+        ("MODULE.bazel", "bazel"),
+        ("build.gradle", "gradle"),
+        ("build.gradle.kts", "gradle"),
+        ("pom.xml", "maven"),
+    ];
+    let mut tags = Vec::new();
+    for &(file, tag) in MARKERS {
+        if workspace.join(file).exists() && !tags.iter().any(|t: &String| t == tag) {
+            tags.push(tag.to_string());
+        }
+    }
+    tags
+}
+
+fn scan_tool_cache_versions(tool_cache: Option<&Path>) -> Vec<String> {
+    let Some(root) = tool_cache.filter(|p| p.is_dir()) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    let Ok(tools) = fs::read_dir(root) else {
+        return out;
+    };
+    let mut tool_entries: Vec<_> = tools.flatten().collect();
+    tool_entries.sort_by_key(std::fs::DirEntry::file_name);
+    for tool_ent in tool_entries {
+        if out.len() >= 64 {
+            break;
+        }
+        let tool_name = tool_ent.file_name().to_string_lossy().into_owned();
+        if !is_safe_cache_label(&tool_name) || tool_name.starts_with("warmstash") {
+            continue;
+        }
+        let tool_path = tool_ent.path();
+        if !fs::symlink_metadata(&tool_path).is_ok_and(|m| m.is_dir()) {
+            continue;
+        }
+        let Ok(vers) = fs::read_dir(&tool_path) else {
+            continue;
+        };
+        let mut ver_names: Vec<String> = vers
+            .flatten()
+            .filter_map(|v| {
+                let s = v.file_name().to_string_lossy().into_owned();
+                (is_safe_cache_label(&s)
+                    && fs::symlink_metadata(v.path()).is_ok_and(|m| m.is_dir()))
+                .then_some(s)
+            })
+            .collect();
+        ver_names.sort();
+        for ver in ver_names.into_iter().take(4) {
+            if out.len() >= 64 {
+                break;
+            }
+            out.push(format!("{tool_name}/{ver}"));
+        }
+    }
+    out
+}
+
+fn is_safe_cache_label(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 32
+        && s != "."
+        && s != ".."
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+}
+
+/// Collects opt-in build-tool internals (`tools` group): Turbo runs, Cargo timings count,
+/// compiler cache stats (`ccache`/`sccache`), and optional `warmstash/cache` local handoff.
+#[must_use]
+pub fn run_tool_traces(
+    workspace: Option<&Path>,
+    runner_temp: Option<&Path>,
+    process_spans: &[ProcessSpan],
+    cache_dirs: &[CacheDirInfo],
+    enabled: bool,
+) -> Option<ToolTraces> {
+    if !enabled {
+        return None;
+    }
+    let deadline = Instant::now() + Duration::from_millis(50);
+    let mut traces = ToolTraces::default();
+    let mut has_any = false;
+
+    if let Some(ws) = workspace.filter(|p| p.is_dir()) {
+        if let Some(turbo) = parse_turbo_runs(ws, deadline) {
+            traces.turbo = Some(turbo);
+            has_any = true;
+        }
+        if let Some(cargo) = scan_cargo_timings(ws) {
+            traces.cargo_timings = Some(cargo);
+            has_any = true;
+        }
+    }
+
+    let saw_ccache = process_spans
+        .iter()
+        .any(|s| s.comm.eq_ignore_ascii_case("ccache"))
+        || cache_dirs.iter().any(|d| d.kind == "ccache" && d.exists);
+    if saw_ccache && Instant::now() < deadline {
+        if let Some(stats) = run_compiler_cache_stats("ccache", &["--show-stats"], deadline) {
+            traces.ccache = Some(stats);
+            has_any = true;
+        }
+    }
+
+    let saw_sccache = process_spans
+        .iter()
+        .any(|s| s.comm.eq_ignore_ascii_case("sccache"))
+        || cache_dirs.iter().any(|d| d.kind == "sccache" && d.exists);
+    if saw_sccache && Instant::now() < deadline {
+        if let Some(stats) = run_compiler_cache_stats("sccache", &["--show-stats"], deadline) {
+            traces.sccache = Some(stats);
+            has_any = true;
+        }
+    }
+
+    if let Some(tmp) = runner_temp.filter(|p| p.is_dir()) {
+        let handoff_path = tmp.join("warmstash-cache-xray.json");
+        if let Ok(meta) = fs::symlink_metadata(&handoff_path) {
+            if meta.file_type().is_file() && meta.len() <= 16_384 {
+                if let Ok(bytes) = fs::read(&handoff_path) {
+                    if let Ok(h) = serde_json::from_slice::<WarmstashCacheHandoff>(&bytes) {
+                        traces.warmstash_cache = Some(h);
+                        has_any = true;
+                    }
+                }
+            }
+        }
+    }
+
+    has_any.then_some(traces)
+}
+
+fn parse_turbo_runs(workspace: &Path, deadline: Instant) -> Option<TurboTraceSummary> {
+    let dir = workspace.join(".turbo/runs");
+    if !dir.is_dir() {
+        return None;
+    }
+    let Ok(rd) = fs::read_dir(&dir) else {
+        return None;
+    };
+    let mut files: Vec<PathBuf> = rd
+        .flatten()
+        .filter_map(|e| {
+            let p = e.path();
+            (p.extension().is_some_and(|x| x == "json")
+                && fs::symlink_metadata(&p)
+                    .is_ok_and(|m| m.file_type().is_file() && m.len() <= 262_144))
+            .then_some(p)
+        })
+        .collect();
+    files.sort();
+    files.reverse();
+
+    let mut summary = TurboTraceSummary::default();
+    for path in files.into_iter().take(8) {
+        if Instant::now() >= deadline {
+            break;
+        }
+        let Ok(bytes) = fs::read(&path) else {
+            continue;
+        };
+        let Ok(val) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+            continue;
+        };
+        let Some(tasks) = val.get("tasks").and_then(serde_json::Value::as_array) else {
+            continue;
+        };
+        summary.runs_parsed += 1;
+        for t in tasks {
+            summary.total_tasks += 1;
+            let cache = t.get("cache");
+            let status = cache
+                .and_then(|c| c.get("status"))
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("");
+            let source = cache
+                .and_then(|c| c.get("source"))
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("");
+            if status.eq_ignore_ascii_case("HIT") {
+                if source.eq_ignore_ascii_case("REMOTE") {
+                    summary.remote_hits += 1;
+                } else {
+                    summary.local_hits += 1;
+                }
+            } else if status.eq_ignore_ascii_case("MISS") {
+                summary.misses += 1;
+            }
+        }
+    }
+    (summary.runs_parsed > 0).then_some(summary)
+}
+
+fn scan_cargo_timings(workspace: &Path) -> Option<CargoTimingsSummary> {
+    let dir = workspace.join("target/cargo-timings");
+    if !dir.is_dir() {
+        return None;
+    }
+    let count = fs::read_dir(&dir)
+        .ok()?
+        .flatten()
+        .filter(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            name.starts_with("cargo-timing")
+                && Path::new(&name)
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("html"))
+        })
+        .count() as u32;
+    (count > 0).then_some(CargoTimingsSummary {
+        reports_found: count,
+        units_compiled: None,
+        total_duration_ms: None,
+    })
+}
+
+fn run_compiler_cache_stats(
+    tool: &str,
+    args: &[&str],
+    deadline: Instant,
+) -> Option<CompilerCacheStats> {
+    let timeout = deadline
+        .saturating_duration_since(Instant::now())
+        .min(Duration::from_millis(20));
+    if timeout.is_zero() {
+        return None;
+    }
+    let Ok(mut child) = Command::new(tool)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        return None;
+    };
+    let mut stdout = child.stdout.take()?;
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        let mut out = Vec::new();
+        let _ = (&mut stdout).take(16_384).read_to_end(&mut out);
+        let _ = tx.send(out);
+    });
+    let Ok(bytes) = rx.recv_timeout(timeout) else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return None;
+    };
+    let ok = child.wait().is_ok_and(|s| s.success());
+    if !ok {
+        return None;
+    }
+    parse_compiler_cache_stats_text(tool, &String::from_utf8_lossy(&bytes))
+}
+
+/// Parses aggregate hit/miss/size counters from `ccache --show-stats` or `sccache --show-stats`.
+#[must_use]
+pub fn parse_compiler_cache_stats_text(tool: &str, text: &str) -> Option<CompilerCacheStats> {
+    let mut hits = None;
+    let mut misses = None;
+    let mut cache_size_mib = None;
+    for line in text.lines() {
+        let low = line.to_ascii_lowercase();
+        if hits.is_none()
+            && (low.contains("cache hits") || low.starts_with("hits:"))
+            && !low.contains("rate")
+        {
+            hits = extract_first_u64(line);
+        } else if misses.is_none() && (low.contains("cache misses") || low.starts_with("misses:")) {
+            misses = extract_first_u64(line);
+        } else if cache_size_mib.is_none() && low.contains("cache size") {
+            cache_size_mib = extract_size_mib(line);
+        }
+    }
+    let h = hits?;
+    let m = misses.unwrap_or(0);
+    let total = h.saturating_add(m);
+    let hit_rate_pct = if total > 0 {
+        ((h as f64 / total as f64) * 10000.0).round() / 100.0
+    } else {
+        0.0
+    };
+    Some(CompilerCacheStats {
+        tool: tool.to_string(),
+        hits: h,
+        misses: m,
+        hit_rate_pct,
+        cache_size_mib,
+    })
+}
+
+fn extract_first_u64(line: &str) -> Option<u64> {
+    line.split_whitespace()
+        .find_map(|tok| tok.parse::<u64>().ok())
+}
+
+fn extract_size_mib(line: &str) -> Option<f64> {
+    let cols: Vec<&str> = line.split_whitespace().collect();
+    for pair in cols.windows(2) {
+        if let Ok(val) = pair[0].parse::<f64>() {
+            match pair[1].to_ascii_lowercase().as_str() {
+                "gib" | "gb" => return Some((val * 1024.0 * 100.0).round() / 100.0),
+                "mib" | "mb" => return Some((val * 100.0).round() / 100.0),
+                "kib" | "kb" => return Some((val / 1024.0 * 100.0).round() / 100.0),
+                _ => {}
+            }
+        }
+    }
+    None
 }

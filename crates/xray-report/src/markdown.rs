@@ -7,8 +7,8 @@
 use std::fmt::Write;
 
 use xray_protocol::{
-    AmdahlBucket, BottleneckBadge, DiskTransport, FindingSeverity, PhaseBucket, StepNameSource,
-    StepSummary, TelemetryLevel, XrayReport,
+    preset_groups, AmdahlBucket, BottleneckBadge, DiskTransport, FindingSeverity, PhaseBucket,
+    StepNameSource, StepSummary, TelemetryLevel, XrayReport,
 };
 
 use crate::buckets::{bucket_short_label, bucket_stage_code};
@@ -261,9 +261,140 @@ fn render_hardware_and_gauges(out: &mut String, report: &XrayReport, kpi: &KpiSu
             escape_code(provider),
         );
     }
+    if let Some(ref pl) = report.placement {
+        let mut parts = Vec::new();
+        if let Some(ref cloud) = pl.cloud_provider {
+            parts.push(format!("`{}`", escape_code(cloud)));
+        }
+        if let Some(ref reg) = pl.region {
+            parts.push(format!("region `{}`", escape_code(reg)));
+        }
+        if let Some(ref zone) = pl.availability_zone {
+            parts.push(format!("zone `{}`", escape_code(zone)));
+        }
+        if let Some(ref it) = pl.instance_type {
+            parts.push(format!("`{}`", escape_code(it)));
+        }
+        if let Some(ref ct) = pl.capacity_type {
+            parts.push(format!("`{}`", escape_code(ct)));
+        }
+        if let Some(asn) = pl.asn {
+            parts.push(format!("AS{asn}"));
+        }
+        if let Some(ref colo) = pl.cf_colo {
+            parts.push(format!("edge `{}`", escape_code(colo)));
+        }
+        if !parts.is_empty() {
+            let src = pl
+                .region_source
+                .as_deref()
+                .map_or(String::new(), |s| format!(" ({})", escape_code(s)));
+            let _ = writeln!(out, "- **Placement:** {}{src}", parts.join(" · "));
+        }
+    }
+    if let Some(qw) = report.run_context.queue_wait_ms {
+        let setup_extra = report.run_context.setup_job_ms.map_or(String::new(), |s| {
+            format!(" · setup `{:.1}s`", s as f64 / 1000.0)
+        });
+        let _ = writeln!(
+            out,
+            "- **Queue Wait:** `{:.1}s`{setup_extra}",
+            qw as f64 / 1000.0
+        );
+    }
+    if let Some(ref cg) = report.cgroup {
+        let mut parts = Vec::new();
+        if cg.in_container {
+            parts.push(format!("cgroup v{}", cg.version));
+        }
+        if let Some(q) = cg.cpu_quota_cores {
+            parts.push(format!("CPU quota `{q:.2}`"));
+        }
+        if let Some(m) = cg.mem_limit_mib {
+            parts.push(format!("RAM limit `{}`", fmt_mib(m)));
+        }
+        if let Some(t) = cg.cpu_throttled_ms.filter(|&v| v > 0) {
+            parts.push(format!("throttled `{:.1}s`", t as f64 / 1000.0));
+        }
+        if let Some(o) = cg.mem_oom_kill_events.filter(|&v| v > 0) {
+            parts.push(format!("OOM kills `{o}`"));
+        }
+        if !parts.is_empty() {
+            let _ = writeln!(out, "- **Container Limits:** {}", parts.join(" · "));
+        }
+    }
+    if let Some(ref nh) = report.network_health {
+        if nh.tcp_out_segs > 0 || nh.nic_speed_mbps.is_some() || !nh.passive_rtts.is_empty() {
+            let mut parts = Vec::new();
+            if nh.tcp_out_segs > 0 {
+                parts.push(format!(
+                    "TCP retrans `{:.2}%` ({}/{})",
+                    nh.tcp_retrans_pct, nh.tcp_retrans_segs, nh.tcp_out_segs
+                ));
+            }
+            if let Some(s) = nh.nic_speed_mbps {
+                parts.push(format!("NIC `{s} Mbps`"));
+            }
+            if let Some(pk) = nh.peak_sockets_used {
+                parts.push(format!("peak sockets `{pk}`"));
+            }
+            for rtt in &nh.passive_rtts {
+                parts.push(format!("{} `{}ms`", escape_code(&rtt.target), rtt.ttfb_ms));
+            }
+            if !parts.is_empty() {
+                let _ = writeln!(out, "- **Network Health:** {}", parts.join(" · "));
+            }
+        }
+    }
+    if let Some(ref ls) = report.linker_summary {
+        if let Some(ref dom) = ls.dominant_linker {
+            let mut parts = vec![format!("`{}`", escape_code(dom))];
+            if ls.link_invocations > 0 {
+                parts.push(format!(
+                    "{:.1}s (×{}, peak RSS {})",
+                    ls.link_duration_ms as f64 / 1000.0,
+                    ls.link_invocations,
+                    fmt_mib(ls.link_peak_rss_mib)
+                ));
+            }
+            if !ls.detected_jobs_flags.is_empty() {
+                parts.push(format!(
+                    "flags `{}`",
+                    escape_code(&ls.detected_jobs_flags.join(" "))
+                ));
+            }
+            let _ = writeln!(out, "- **Linker:** {}", parts.join(" · "));
+        }
+    }
+    if let Some(ref wf) = report.workspace_forensics {
+        if !wf.stack_tags.is_empty() {
+            let _ = writeln!(
+                out,
+                "- **Stack:** {}",
+                wf.stack_tags
+                    .iter()
+                    .map(|t| format!("`{}`", escape_code(t)))
+                    .collect::<Vec<_>>()
+                    .join(" · ")
+            );
+        }
+    }
+    let custom_groups_suffix = if !report.telemetry_groups.is_empty()
+        && report.telemetry_groups != preset_groups(report.telemetry_level)
+    {
+        let joined = report
+            .telemetry_groups
+            .iter()
+            .map(|g| g.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!(" (`{joined}`)")
+    } else {
+        String::new()
+    };
     let _ = writeln!(
         out,
-        "- **Step Source:** `{}` · **Telemetry:** `{}`",
+        "- **Step Source:** `{}` · **Telemetry:** `{}`{custom_groups_suffix}",
         step_source_label(report.run_context.step_name_source),
         telemetry_level_label(report.telemetry_level),
     );
@@ -1534,8 +1665,10 @@ const fn step_source_label(s: StepNameSource) -> &'static str {
 
 const fn telemetry_level_label(t: TelemetryLevel) -> &'static str {
     match t {
-        TelemetryLevel::Standard => "standard",
         TelemetryLevel::Minimal => "minimal",
+        TelemetryLevel::Lite => "lite",
+        TelemetryLevel::Standard => "standard",
+        TelemetryLevel::Deep => "deep",
     }
 }
 

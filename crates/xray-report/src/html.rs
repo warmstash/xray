@@ -54,7 +54,12 @@ const dur=Math.max(1,rc.job_duration_ms||0)/1000,iv=Math.max(1,(R.collector_meta
 const avgC=S.length?S.reduce((a,b)=>a+b.active_cores,0)/S.length:0,cs=S.reduce((a,b)=>a+b.active_cores*iv,0);
 const pkM=S.length?Math.max(...S.map(x=>x.mem_used_mib)):0;
 const dw=S.reduce((a,b)=>a+b.disk_write_kib_s*iv/1024,0),dr=S.reduce((a,b)=>a+b.disk_read_kib_s*iv/1024,0);
-$('meta').innerHTML=esc(`${{hw.cpu_model||'?'}} · ${{hw.logical_cpus||0}} vCPU · ${{hw.kernel_release||''}} · ${{rc.step_name_source||''}} · xray v${{R.xray_version||''}}`);
+const pl=R.placement||null,plTxt=pl?[' · ',pl.cloud_provider,pl.region,pl.availability_zone,pl.instance_type].filter(Boolean).join(' '):'';
+const qwTxt=rc.queue_wait_ms!=null?` · queue ${{(rc.queue_wait_ms/1000).toFixed(1)}}s`:'';
+const cgTxt=(R.cgroup&&R.cgroup.in_container)?` · cgroup v${{R.cgroup.version}}${{R.cgroup.cpu_quota_cores?' '+R.cgroup.cpu_quota_cores+'c':''}}${{R.cgroup.mem_limit_mib?' '+fmtM(R.cgroup.mem_limit_mib):''}}`:'';
+const nhTxt=(R.network_health&&R.network_health.tcp_out_segs>0)?` · retrans ${{R.network_health.tcp_retrans_pct}}%`:'';
+const lnTxt=(R.linker_summary&&R.linker_summary.dominant_linker)?` · linker ${{R.linker_summary.dominant_linker}}`:'';
+$('meta').innerHTML=esc(`${{hw.cpu_model||'?'}} · ${{hw.logical_cpus||0}} vCPU · ${{hw.kernel_release||''}} · ${{rc.step_name_source||''}} · xray v${{R.xray_version||''}}${{plTxt}}${{qwTxt}}${{cgTxt}}${{nhTxt}}${{lnTxt}}`);
 if(R.failure_autopsy){{const a=R.failure_autopsy;$('autopsy').innerHTML=`<div class="alert"><b>Failure Autopsy (${{esc(a.likely_cause)}})</b> — ${{esc(a.diagnosis)}}</div>`}}
 $('kpis').innerHTML=[['Wall-Clock',dur.toFixed(1)+'s'],['Avg Cores',`${{avgC.toFixed(2)}} / ${{hw.logical_cpus||0}}`],['Compute',cs.toFixed(1)+' core-s'],['Peak RAM',fmtM(pkM)],['Disk R / W',`${{fmtM(dr)}} / ${{fmtM(dw)}}`],['Findings',(R.findings||[]).length]].map(([k,v])=>`<div class="kpi"><span style="color:var(--muted)">${{esc(k)}}</span><b>${{esc(v)}}</b></div>`).join('');
 const am=(R.amdahl&&R.amdahl.buckets)||[];

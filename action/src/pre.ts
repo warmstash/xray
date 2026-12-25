@@ -1,3 +1,3 @@
-import { runPre } from "./lifecycle";
+import { runPre } from "./lifecycle-pre";
 
 void runPre();

@@ -2,7 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use xray_protocol::{DiskDevSample, DiskTransport, NetIfaceSample};
+use xray_protocol::{CgroupLimits, DiskDevSample, DiskTransport, MachinePlacement, NetIfaceSample};
 
 /// Cumulative CPU jiffies from a `/proc/stat` line.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -49,14 +49,18 @@ impl CpuTimes {
     }
 }
 
-/// Snapshot of aggregate and per-core counters from `/proc/stat`.
+/// Snapshot of aggregate, per-core, scheduler, and fork counters from `/proc/stat`.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct CpuStatSnapshot {
     pub aggregate: CpuTimes,
     pub cores: Vec<CpuTimes>,
+    pub procs_running: Option<u32>,
+    pub procs_blocked: Option<u32>,
+    pub ctxt: Option<u64>,
+    pub processes: Option<u64>,
 }
 
-/// Computed CPU utilization over a sampling interval.
+/// Computed CPU utilization and scheduler deltas over a sampling interval.
 #[derive(Debug, Default, Clone, PartialEq)]
 pub struct CpuDelta {
     pub active_cores: f64,
@@ -65,9 +69,14 @@ pub struct CpuDelta {
     pub iowait_pct: f64,
     pub steal_pct: f64,
     pub per_core_busy_pct: Vec<f64>,
+    pub procs_running: Option<u32>,
+    pub procs_blocked: Option<u32>,
+    pub ctxt_per_s: Option<u64>,
+    pub forks_per_s: Option<u64>,
 }
 
-/// Parses `/proc/stat` aggregate (`cpu`) and per-core (`cpu0..N`) lines.
+/// Parses `/proc/stat` aggregate (`cpu`), per-core (`cpu0..N`), `procs_running`, `procs_blocked`,
+/// `ctxt`, and `processes` lines.
 #[must_use]
 pub fn parse_proc_stat(text: &str) -> CpuStatSnapshot {
     let mut snap = CpuStatSnapshot::default();
@@ -82,6 +91,14 @@ pub fn parse_proc_stat(text: &str) -> CpuStatSnapshot {
             if !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()) {
                 snap.cores.push(parse_cpu_cols(cols));
             }
+        } else if label == "procs_running" {
+            snap.procs_running = cols.next().and_then(|s| s.parse::<u32>().ok());
+        } else if label == "procs_blocked" {
+            snap.procs_blocked = cols.next().and_then(|s| s.parse::<u32>().ok());
+        } else if label == "ctxt" {
+            snap.ctxt = cols.next().and_then(|s| s.parse::<u64>().ok());
+        } else if label == "processes" {
+            snap.processes = cols.next().and_then(|s| s.parse::<u64>().ok());
         }
     }
     snap
@@ -150,7 +167,33 @@ pub fn compute_cpu_delta(prev: &CpuStatSnapshot, curr: &CpuStatSnapshot) -> CpuD
         iowait_pct,
         steal_pct,
         per_core_busy_pct,
+        procs_running: curr.procs_running,
+        procs_blocked: curr.procs_blocked,
+        ctxt_per_s: None,
+        forks_per_s: None,
     }
+}
+
+/// Computes `ctxt_per_s` and `forks_per_s` from two `/proc/stat` snapshots.
+#[must_use]
+pub fn compute_sched_rates(
+    prev: &CpuStatSnapshot,
+    curr: &CpuStatSnapshot,
+    interval_ms: u64,
+) -> (Option<u64>, Option<u64>) {
+    if interval_ms == 0 {
+        return (None, None);
+    }
+    let interval_s = interval_ms as f64 / 1000.0;
+    let ctxt = match (prev.ctxt, curr.ctxt) {
+        (Some(p), Some(c)) => Some((c.saturating_sub(p) as f64 / interval_s).round() as u64),
+        _ => None,
+    };
+    let forks = match (prev.processes, curr.processes) {
+        (Some(p), Some(c)) => Some((c.saturating_sub(p) as f64 / interval_s).round() as u64),
+        _ => None,
+    };
+    (ctxt, forks)
 }
 
 /// Memory metrics parsed from `/proc/meminfo` (values in MiB).
@@ -271,8 +314,10 @@ pub fn compute_psi_pct(prev_us: u64, curr_us: u64, interval_ms: u64) -> f64 {
 pub struct DiskDevStat {
     pub reads_completed: u64,
     pub sectors_read: u64,
+    pub read_ms: u64,
     pub writes_completed: u64,
     pub sectors_written: u64,
+    pub write_ms: u64,
     pub io_ms: u64,
 }
 
@@ -309,8 +354,10 @@ pub fn parse_diskstats<S: std::hash::BuildHasher>(
             DiskDevStat {
                 reads_completed: parse_col(3),
                 sectors_read: parse_col(5),
+                read_ms: parse_col(6),
                 writes_completed: parse_col(7),
                 sectors_written: parse_col(9),
+                write_ms: parse_col(10),
                 io_ms: parse_col(12),
             },
         );
@@ -370,6 +417,8 @@ pub fn compute_disk_delta_with_stacked<
         let d_writes = c.writes_completed.saturating_sub(p.writes_completed);
         let d_read_sectors = c.sectors_read.saturating_sub(p.sectors_read);
         let d_write_sectors = c.sectors_written.saturating_sub(p.sectors_written);
+        let d_read_ms = c.read_ms.saturating_sub(p.read_ms);
+        let d_write_ms = c.write_ms.saturating_sub(p.write_ms);
         let dio_ms = c.io_ms.saturating_sub(p.io_ms);
         if !stacked_devs.contains(dev) {
             reads = reads.saturating_add(d_reads);
@@ -391,6 +440,8 @@ pub fn compute_disk_delta_with_stacked<
                 read_ops: d_reads,
                 write_ops: d_writes,
                 io_ms: dio_ms,
+                read_ms: d_read_ms,
+                write_ms: d_write_ms,
             });
         }
     }
@@ -597,7 +648,12 @@ pub struct CpuInfo {
     pub model: String,
     pub logical_cpus: u32,
     pub physical_cores: Option<u32>,
+    pub isa_flags: Vec<String>,
 }
+
+const ALLOWED_ISA_FLAGS: &[&str] = &[
+    "avx2", "avx512f", "aes", "sha_ni", "neon", "asimd", "sve", "sve2", "sha1", "sha2",
+];
 
 /// Parses `/proc/cpuinfo` on both x86 (`model name`) and `aarch64` (`CPU implementer` + `CPU part`).
 #[must_use]
@@ -608,6 +664,7 @@ pub fn parse_cpuinfo(text: &str) -> CpuInfo {
     let mut physical_cores: Option<u32> = None;
     let mut arm_implementer: Option<String> = None;
     let mut arm_part: Option<String> = None;
+    let mut isa_flags: Vec<String> = Vec::new();
 
     for line in text.lines() {
         let Some((raw_k, raw_v)) = line.split_once(':') else {
@@ -627,6 +684,15 @@ pub fn parse_cpuinfo(text: &str) -> CpuInfo {
                 arm_implementer = Some(val.to_ascii_lowercase());
             }
             "CPU part" if arm_part.is_none() => arm_part = Some(val.to_ascii_lowercase()),
+            "flags" | "Features" if isa_flags.is_empty() => {
+                for tok in val.split_whitespace() {
+                    let low = tok.to_ascii_lowercase();
+                    if ALLOWED_ISA_FLAGS.contains(&low.as_str()) && !isa_flags.contains(&low) {
+                        isa_flags.push(low);
+                    }
+                }
+                isa_flags.sort();
+            }
             _ => {}
         }
     }
@@ -648,6 +714,7 @@ pub fn parse_cpuinfo(text: &str) -> CpuInfo {
         model: resolved_model,
         logical_cpus,
         physical_cores,
+        isa_flags,
     }
 }
 
@@ -769,6 +836,7 @@ pub struct MountEntry {
     pub device: String,
     pub mount_point: String,
     pub fs_type: String,
+    pub options: Vec<String>,
 }
 
 /// Parses `/proc/mounts`, unescaping common octal sequences (`\040`, `\011`, `\012`, `\134`).
@@ -782,13 +850,422 @@ pub fn parse_proc_mounts(text: &str) -> Vec<MountEntry> {
         else {
             continue;
         };
+        let options = cols.next().map_or_else(Vec::new, |opts| {
+            opts.split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && s.len() <= 40)
+                .take(16)
+                .map(str::to_string)
+                .collect()
+        });
         out.push(MountEntry {
             device: unescape_mount_field(device),
             mount_point: unescape_mount_field(mount_point),
             fs_type: unescape_mount_field(fs_type),
+            options,
         });
     }
     out
+}
+
+/// Cumulative memory reclaim and OOM counters from `/proc/vmstat`.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct VmStatSnapshot {
+    pub oom_kill: u64,
+    pub pswpin: u64,
+    pub pswpout: u64,
+    pub pgmajfault: u64,
+    pub allocstall: u64,
+}
+
+/// Parses OOM, swap, major fault, and direct-reclaim stall counters from `/proc/vmstat`.
+#[must_use]
+pub fn parse_proc_vmstat(text: &str) -> VmStatSnapshot {
+    let mut snap = VmStatSnapshot::default();
+    for line in text.lines() {
+        let mut cols = line.split_whitespace();
+        let (Some(k), Some(v_s)) = (cols.next(), cols.next()) else {
+            continue;
+        };
+        let Ok(v) = v_s.parse::<u64>() else {
+            continue;
+        };
+        match k {
+            "oom_kill" => snap.oom_kill = v,
+            "pswpin" => snap.pswpin = v,
+            "pswpout" => snap.pswpout = v,
+            "pgmajfault" => snap.pgmajfault = v,
+            "allocstall_normal" | "allocstall_movable" | "allocstall_dma32" | "allocstall_dma" => {
+                snap.allocstall = snap.allocstall.saturating_add(v);
+            }
+            _ => {}
+        }
+    }
+    snap
+}
+
+/// Parses `(allocated, max)` open file descriptors from `/proc/sys/fs/file-nr`.
+#[must_use]
+pub fn parse_proc_file_nr(text: &str) -> Option<(u64, u64)> {
+    let mut cols = text.split_whitespace();
+    let allocated = cols.next()?.parse::<u64>().ok()?;
+    let _free = cols.next()?;
+    let max = cols.next()?.parse::<u64>().ok()?;
+    Some((allocated, max))
+}
+
+/// Cumulative TCP counters from `/proc/net/snmp`.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct TcpSnmpSnapshot {
+    pub out_segs: u64,
+    pub retrans_segs: u64,
+    pub in_errs: u64,
+}
+
+/// Parses `OutSegs`, `RetransSegs`, and `InErrs` from `/proc/net/snmp`.
+#[must_use]
+pub fn parse_proc_net_snmp(text: &str) -> Option<TcpSnmpSnapshot> {
+    let mut lines = text.lines();
+    while let Some(line) = lines.next() {
+        if let Some(hdr_rest) = line.strip_prefix("Tcp:") {
+            let Some(val_line) = lines.next() else {
+                break;
+            };
+            let Some(val_rest) = val_line.strip_prefix("Tcp:") else {
+                continue;
+            };
+            let headers: Vec<&str> = hdr_rest.split_whitespace().collect();
+            let values: Vec<&str> = val_rest.split_whitespace().collect();
+            let mut snap = TcpSnmpSnapshot::default();
+            for (i, h) in headers.iter().enumerate() {
+                if let Some(v) = values.get(i).and_then(|s| s.parse::<u64>().ok()) {
+                    match *h {
+                        "OutSegs" => snap.out_segs = v,
+                        "RetransSegs" => snap.retrans_segs = v,
+                        "InErrs" => snap.in_errs = v,
+                        _ => {}
+                    }
+                }
+            }
+            return Some(snap);
+        }
+    }
+    None
+}
+
+/// Aggregate socket counts from `/proc/net/sockstat` (zero IP addresses).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct SockStatSnapshot {
+    pub sockets_used: Option<u64>,
+    pub tcp_inuse: Option<u64>,
+}
+
+/// Parses `sockets: used` and `TCP: inuse` from `/proc/net/sockstat`.
+#[must_use]
+pub fn parse_proc_net_sockstat(text: &str) -> SockStatSnapshot {
+    let mut snap = SockStatSnapshot::default();
+    for line in text.lines() {
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        if cols.len() >= 3 && cols[0] == "sockets:" && cols[1] == "used" {
+            snap.sockets_used = cols[2].parse::<u64>().ok();
+        } else if cols.len() >= 3 && cols[0] == "TCP:" && cols[1] == "inuse" {
+            snap.tcp_inuse = cols[2].parse::<u64>().ok();
+        }
+    }
+    snap
+}
+
+/// Parses `Threads:` count from `/proc/<pid>/status`.
+#[must_use]
+pub fn parse_proc_pid_threads(text: &str) -> Option<u32> {
+    text.lines()
+        .find_map(|line| line.strip_prefix("Threads:")?.trim().parse::<u32>().ok())
+}
+
+/// Validates a safe cloud region/zone/instance token (strict ASCII, no whitespace or slashes).
+#[must_use]
+pub fn is_safe_placement_token(s: &str) -> bool {
+    let len = s.len();
+    (2..=48).contains(&len)
+        && s.as_bytes()[0].is_ascii_alphanumeric()
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+/// Extracts cloud provider, region, and optional zone from `/etc/resolv.conf` search domains.
+/// Strictly discards any GCP project ID segment.
+#[must_use]
+pub fn parse_resolv_conf_placement(
+    text: &str,
+) -> Option<(&'static str, Option<String>, Option<String>, &'static str)> {
+    for line in text.lines() {
+        let trimmed = line.trim();
+        let Some(rest) = trimmed
+            .strip_prefix("search ")
+            .or_else(|| trimmed.strip_prefix("domain "))
+        else {
+            continue;
+        };
+        for domain in rest.split_whitespace() {
+            let low = domain.trim_end_matches('.').to_ascii_lowercase();
+            if low == "ec2.internal" {
+                return Some((
+                    "aws",
+                    Some("us-east-1".to_string()),
+                    None,
+                    "dns:ec2.internal",
+                ));
+            }
+            if let Some(region) = low.strip_suffix(".compute.internal") {
+                if is_aws_region(region) {
+                    return Some((
+                        "aws",
+                        Some(region.to_string()),
+                        None,
+                        "dns:compute.internal",
+                    ));
+                }
+            }
+            // GCP zonal DNS: `<zone>.c.<project>.internal` — extract ONLY validated `<zone>`.
+            if let Some(after_internal) = low.strip_suffix(".internal") {
+                if let Some((zone, rest_c)) = after_internal.split_once(".c.") {
+                    if !rest_c.is_empty() && is_gcp_zone(zone) {
+                        let region = zone.rsplit_once('-').map(|(r, _)| r.to_string());
+                        return Some(("gcp", region, Some(zone.to_string()), "dns:gce-zonal"));
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn is_aws_region(s: &str) -> bool {
+    let parts: Vec<&str> = s.split('-').collect();
+    parts.len() == 3
+        && parts[0].len() == 2
+        && parts[0].bytes().all(|b| b.is_ascii_lowercase())
+        && !parts[1].is_empty()
+        && parts[1].bytes().all(|b| b.is_ascii_lowercase())
+        && !parts[2].is_empty()
+        && parts[2].bytes().all(|b| b.is_ascii_digit())
+}
+
+fn is_gcp_zone(s: &str) -> bool {
+    let parts: Vec<&str> = s.split('-').collect();
+    parts.len() == 3
+        && !parts[0].is_empty()
+        && parts[0].bytes().all(|b| b.is_ascii_lowercase())
+        && parts[1].len() >= 2
+        && parts[1].bytes().all(|b| b.is_ascii_alphanumeric())
+        && parts[1].bytes().any(|b| b.is_ascii_digit())
+        && parts[2].len() == 1
+        && parts[2].bytes().all(|b| b.is_ascii_lowercase())
+}
+
+/// Parses non-secret placement metadata from `/run/cloud-init/instance-data.json`.
+/// Never reads or emits instance IDs, account IDs, private IPs, SSH keys, or user-data.
+#[must_use]
+pub fn parse_cloud_init_instance_data(text: &str) -> Option<MachinePlacement> {
+    let val: serde_json::Value = serde_json::from_str(text).ok()?;
+    let v1 = val.get("v1");
+    let ds_meta = val.get("ds").and_then(|d| d.get("meta_data"));
+    let azure_compute = ds_meta
+        .and_then(|m| m.get("imds"))
+        .and_then(|i| i.get("compute"));
+
+    let clean_str = |opt: Option<&serde_json::Value>| -> Option<String> {
+        let s = opt?.as_str()?.trim();
+        (is_safe_placement_token(s) && !s.eq_ignore_ascii_case("none") && s != "n/a")
+            .then(|| s.to_string())
+    };
+
+    let raw_cloud = clean_str(v1.and_then(|v| v.get("cloud_name")))
+        .or_else(|| clean_str(v1.and_then(|v| v.get("cloud-name"))));
+    let cloud_provider = raw_cloud
+        .as_deref()
+        .map(|c| match c.to_ascii_lowercase().as_str() {
+            "aws" | "ec2" => "aws".to_string(),
+            "azure" => "azure".to_string(),
+            "gce" | "gcp" => "gcp".to_string(),
+            "oracle" | "oci" => "oci".to_string(),
+            "hetzner" => "hetzner".to_string(),
+            "digitalocean" => "digitalocean".to_string(),
+            other => other.to_string(),
+        });
+
+    let region = clean_str(v1.and_then(|v| v.get("region")))
+        .or_else(|| clean_str(azure_compute.and_then(|c| c.get("location"))))
+        .map(|s| s.to_ascii_lowercase());
+    let availability_zone = v1
+        .and_then(|v| {
+            v.get("availability_zone")
+                .or_else(|| v.get("availability-zone"))
+        })
+        .or_else(|| azure_compute.and_then(|c| c.get("zone")))
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|z| {
+            !z.is_empty()
+                && z.len() <= 48
+                && !z.eq_ignore_ascii_case("none")
+                && *z != "n/a"
+                && z.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+        })
+        .map(str::to_string);
+    let instance_type = clean_str(ds_meta.and_then(|m| m.get("instance-type")))
+        .or_else(|| clean_str(ds_meta.and_then(|m| m.get("instance_type"))))
+        .or_else(|| clean_str(azure_compute.and_then(|c| c.get("vmSize"))));
+    let capacity_type = clean_str(azure_compute.and_then(|c| c.get("priority"))).map(|p| {
+        if p.eq_ignore_ascii_case("spot") {
+            "spot".to_string()
+        } else {
+            p.to_ascii_lowercase()
+        }
+    });
+
+    if cloud_provider.is_none()
+        && region.is_none()
+        && availability_zone.is_none()
+        && instance_type.is_none()
+    {
+        return None;
+    }
+
+    let mut evidence = Vec::new();
+    if let Some(ref c) = cloud_provider {
+        evidence.push(format!("cloud_init:{c}"));
+    } else {
+        evidence.push("cloud_init".to_string());
+    }
+    Some(MachinePlacement {
+        cloud_provider,
+        region_source: region.as_ref().map(|_| "cloud_init".to_string()),
+        confidence: Some("high".to_string()),
+        region,
+        availability_zone,
+        instance_type,
+        capacity_type,
+        evidence,
+        ..MachinePlacement::default()
+    })
+}
+
+/// Parses cgroup v2 `cpu.max` (`<quota> <period>`) into fractional vCPUs (`None` if `"max"`).
+#[must_use]
+pub fn parse_cgroup_v2_cpu_max(text: &str) -> Option<f64> {
+    let mut cols = text.split_whitespace();
+    let quota_s = cols.next()?;
+    if quota_s == "max" {
+        return None;
+    }
+    let quota = quota_s.parse::<f64>().ok()?;
+    let period = cols.next()?.parse::<f64>().ok()?;
+    if quota > 0.0 && period > 0.0 {
+        Some(round2(quota / period))
+    } else {
+        None
+    }
+}
+
+/// Parses cgroup v2 `cpu.stat` (`nr_throttled`, `throttled_usec`).
+#[must_use]
+pub fn parse_cgroup_v2_cpu_stat(text: &str) -> (Option<u64>, Option<u64>) {
+    let mut nr = None;
+    let mut usec = None;
+    for line in text.lines() {
+        let mut cols = line.split_whitespace();
+        let (Some(k), Some(v_s)) = (cols.next(), cols.next()) else {
+            continue;
+        };
+        let Ok(v) = v_s.parse::<u64>() else {
+            continue;
+        };
+        match k {
+            "nr_throttled" => nr = Some(v),
+            "throttled_usec" => usec = Some(v),
+            _ => {}
+        }
+    }
+    (nr, usec)
+}
+
+/// Parses cgroup v2/v1 memory limit in bytes into MiB (`None` if `"max"` or huge sentinel).
+#[must_use]
+pub fn parse_cgroup_mem_limit_mib(text: &str) -> Option<u64> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() || trimmed == "max" {
+        return None;
+    }
+    let bytes = trimmed.parse::<u64>().ok()?;
+    // Ignore kernel "unlimited" sentinels (e.g. 2^63 - 4096 on cgroup v1).
+    if bytes == 0 || bytes >= (1u64 << 50) {
+        return None;
+    }
+    Some(bytes / (1024 * 1024))
+}
+
+/// Parses cgroup v2 `memory.events` (`high`, `max`, `oom`, `oom_kill`).
+#[must_use]
+pub fn parse_cgroup_v2_mem_events(text: &str) -> CgroupLimits {
+    let mut lim = CgroupLimits {
+        version: 2,
+        ..CgroupLimits::default()
+    };
+    for line in text.lines() {
+        let mut cols = line.split_whitespace();
+        let (Some(k), Some(v_s)) = (cols.next(), cols.next()) else {
+            continue;
+        };
+        let Ok(v) = v_s.parse::<u64>() else {
+            continue;
+        };
+        match k {
+            "high" => lim.mem_high_events = Some(v),
+            "max" => lim.mem_max_events = Some(v),
+            "oom" => lim.mem_oom_events = Some(v),
+            "oom_kill" => lim.mem_oom_kill_events = Some(v),
+            _ => {}
+        }
+    }
+    lim
+}
+
+/// Parses Linux online node list (e.g. `"0"`, `"0-3"`, `"0,2"`) into a count.
+#[must_use]
+pub fn parse_node_online_count(text: &str) -> Option<u32> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut total = 0u32;
+    for part in trimmed.split(',') {
+        let p = part.trim();
+        if let Some((a_s, b_s)) = p.split_once('-') {
+            let a = a_s.parse::<u32>().ok()?;
+            let b = b_s.parse::<u32>().ok()?;
+            if b >= a {
+                total = total.saturating_add(b - a + 1);
+            }
+        } else if p.parse::<u32>().is_ok() {
+            total = total.saturating_add(1);
+        }
+    }
+    (total > 0).then_some(total)
+}
+
+/// Parses `/sys/devices/system/cpu/cpu0/cache/index*/size` (e.g. `"1024K"`, `"36M"`) into KiB.
+#[must_use]
+pub fn parse_cache_size_kib(text: &str) -> Option<u64> {
+    let t = text.trim();
+    if let Some(num) = t.strip_suffix('K').or_else(|| t.strip_suffix('k')) {
+        num.parse::<u64>().ok()
+    } else if let Some(num) = t.strip_suffix('M').or_else(|| t.strip_suffix('m')) {
+        num.parse::<u64>().ok().map(|m| m.saturating_mul(1024))
+    } else {
+        t.parse::<u64>().ok().map(|b| b / 1024)
+    }
 }
 
 fn unescape_mount_field(raw: &str) -> String {
@@ -971,8 +1448,10 @@ Cached:          512000 kB
                 DiskDevStat {
                     reads_completed: 10,
                     sectors_read: 200,
+                    read_ms: 5,
                     writes_completed: 20,
                     sectors_written: 400,
+                    write_ms: 10,
                     io_ms: 100,
                 },
             ),
@@ -981,8 +1460,10 @@ Cached:          512000 kB
                 DiskDevStat {
                     reads_completed: 10,
                     sectors_read: 200,
+                    read_ms: 5,
                     writes_completed: 20,
                     sectors_written: 400,
+                    write_ms: 10,
                     io_ms: 100,
                 },
             ),
@@ -993,8 +1474,10 @@ Cached:          512000 kB
                 DiskDevStat {
                     reads_completed: 15,
                     sectors_read: 600,
+                    read_ms: 20,
                     writes_completed: 25,
                     sectors_written: 1000,
+                    write_ms: 40,
                     io_ms: 220,
                 },
             ),
@@ -1003,8 +1486,10 @@ Cached:          512000 kB
                 DiskDevStat {
                     reads_completed: 15,
                     sectors_read: 600,
+                    read_ms: 20,
                     writes_completed: 25,
                     sectors_written: 1000,
+                    write_ms: 40,
                     io_ms: 220,
                 },
             ),
@@ -1013,8 +1498,10 @@ Cached:          512000 kB
                 DiskDevStat {
                     reads_completed: 7,
                     sectors_read: 200,
+                    read_ms: 14,
                     writes_completed: 0,
                     sectors_written: 0,
+                    write_ms: 0,
                     io_ms: 30,
                 },
             ),
@@ -1166,5 +1653,86 @@ cpu cores\t: 2
             format_rfc3339_utc_ms(1_766_145_600_120),
             "2025-12-19T12:00:00.120Z"
         );
+    }
+
+    #[test]
+    fn parses_vmstat_snmp_sockstat_cgroup_resolv_and_cloud_init() {
+        let stat = parse_proc_stat(
+            "cpu 100 0 50 850 0 0 0 0 0 0\ncpu0 100 0 50 850 0 0 0 0 0 0\nctxt 5000\nprocesses 120\nprocs_running 6\nprocs_blocked 2\n",
+        );
+        assert_eq!(stat.procs_running, Some(6));
+        assert_eq!(stat.procs_blocked, Some(2));
+        assert_eq!(stat.ctxt, Some(5000));
+        assert_eq!(stat.processes, Some(120));
+
+        let vm = parse_proc_vmstat("oom_kill 3\npswpin 10\npswpout 20\npgmajfault 45\nallocstall_normal 4\nallocstall_movable 2\n");
+        assert_eq!(vm.oom_kill, 3);
+        assert_eq!(vm.pgmajfault, 45);
+        assert_eq!(vm.allocstall, 6);
+
+        assert_eq!(
+            parse_proc_file_nr("2048\t0\t1048576\n"),
+            Some((2048, 1_048_576))
+        );
+
+        let snmp = parse_proc_net_snmp(
+            "Tcp: RtoAlgorithm ActiveOpens OutSegs RetransSegs InErrs\nTcp: 1 5 1000 25 3\n",
+        )
+        .unwrap();
+        assert_eq!(snmp.out_segs, 1000);
+        assert_eq!(snmp.retrans_segs, 25);
+        assert_eq!(snmp.in_errs, 3);
+
+        let sock = parse_proc_net_sockstat("sockets: used 142\nTCP: inuse 31 orphan 0\n");
+        assert_eq!(sock.sockets_used, Some(142));
+        assert_eq!(sock.tcp_inuse, Some(31));
+
+        assert_eq!(
+            parse_proc_pid_threads("Name:\tcargo\nThreads:\t16\n"),
+            Some(16)
+        );
+        assert_eq!(parse_cgroup_v2_cpu_max("400000 100000\n"), Some(4.0));
+        assert_eq!(parse_cgroup_v2_cpu_max("max 100000\n"), None);
+        assert_eq!(
+            parse_cgroup_v2_cpu_stat("nr_throttled 12\nthrottled_usec 5500000\n"),
+            (Some(12), Some(5_500_000))
+        );
+        assert_eq!(parse_cgroup_mem_limit_mib("8589934592\n"), Some(8192));
+        assert_eq!(parse_cgroup_mem_limit_mib("max\n"), None);
+        let ev = parse_cgroup_v2_mem_events("high 2\nmax 1\noom 1\noom_kill 1\n");
+        assert_eq!(ev.mem_oom_kill_events, Some(1));
+        assert_eq!(parse_node_online_count("0-1,3\n"), Some(3));
+        assert_eq!(parse_cache_size_kib("36M\n"), Some(36 * 1024));
+
+        assert_eq!(
+            parse_resolv_conf_placement("search us-west-2.compute.internal\n"),
+            Some((
+                "aws",
+                Some("us-west-2".to_string()),
+                None,
+                "dns:compute.internal"
+            ))
+        );
+        // GCP project ID MUST be stripped!
+        let gcp = parse_resolv_conf_placement("search us-central1-a.c.secret-corp-prod.internal\n");
+        assert_eq!(
+            gcp,
+            Some((
+                "gcp",
+                Some("us-central1".to_string()),
+                Some("us-central1-a".to_string()),
+                "dns:gce-zonal"
+            ))
+        );
+
+        let ci = parse_cloud_init_instance_data(
+            r#"{"v1":{"cloud_name":"azure","region":"eastus2","availability_zone":"2"},"ds":{"meta_data":{"instance-id":"secret-vm-id","imds":{"compute":{"vmSize":"Standard_D4s_v5","priority":"Spot"}}}}}"#,
+        )
+        .unwrap();
+        assert_eq!(ci.cloud_provider.as_deref(), Some("azure"));
+        assert_eq!(ci.region.as_deref(), Some("eastus2"));
+        assert_eq!(ci.availability_zone.as_deref(), Some("2"));
+        assert_eq!(ci.instance_type.as_deref(), Some("Standard_D4s_v5"));
+        assert_eq!(ci.capacity_type.as_deref(), Some("spot"));
     }
 }

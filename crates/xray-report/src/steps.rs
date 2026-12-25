@@ -4,9 +4,9 @@
 use std::collections::{BTreeMap, HashMap};
 
 use xray_protocol::{
-    ApiStepRecord, ApiStepsInput, BottleneckBadge, DiskDevSummary, DiskTransport, FailureAutopsy,
-    MountInfo, NetIfaceSummary, PhaseBucket, ProcessSpan, Sample1Hz, StageMarker, StepNameSource,
-    StepSummary, StepWindow, ToolRollup,
+    ActionRefInfo, ApiStepRecord, ApiStepsInput, BottleneckBadge, CgroupLimits, DiskDevSummary,
+    DiskTransport, FailureAutopsy, LinkerSummary, MountInfo, NetIfaceSummary, PhaseBucket,
+    ProcessSpan, Sample1Hz, StageMarker, StepNameSource, StepSummary, StepWindow, ToolRollup,
 };
 
 use crate::badges::classify_bottleneck_badge;
@@ -712,6 +712,18 @@ pub fn compute_failure_autopsy(
     steps: &[StepSummary],
     samples: &[Sample1Hz],
 ) -> Option<FailureAutopsy> {
+    compute_failure_autopsy_ext(steps, samples, 0, None, &[])
+}
+
+/// Extended failure autopsy incorporating definitive kernel/cgroup OOM kills and inode exhaustion.
+#[must_use]
+pub fn compute_failure_autopsy_ext(
+    steps: &[StepSummary],
+    samples: &[Sample1Hz],
+    total_oom_kills: u64,
+    cgroup: Option<&CgroupLimits>,
+    mounts: &[MountInfo],
+) -> Option<FailureAutopsy> {
     let failed: Vec<&StepSummary> = steps
         .iter()
         .filter(|s| {
@@ -756,7 +768,28 @@ pub fn compute_failure_autopsy(
             (avg_c, p_mem, m_avail, p_swap, m_root, psi, avg_st)
         };
 
-    let (likely_cause, diagnosis) = if min_root.is_some_and(|v| v <= 512) {
+    let cgroup_oom = cgroup.and_then(|c| c.mem_oom_kill_events).unwrap_or(0);
+    let root_inodes_exhausted = mounts
+        .iter()
+        .any(|m| m.path == "/" && m.min_avail_inodes == Some(0));
+
+    let (likely_cause, diagnosis) = if total_oom_kills > 0 || cgroup_oom > 0 {
+        (
+            "kernel_oom_kill",
+            format!(
+                "OOM killer fired (kernel: {total_oom_kills}, cgroup: {cgroup_oom}) during `{}` (min {min_avail} MiB avail, peak {peak_mem} MiB used).",
+                primary.name,
+            ),
+        )
+    } else if root_inodes_exhausted {
+        (
+            "inode_exhaustion",
+            format!(
+                "Root filesystem ran out of free inodes (0 available) before `{}` failed.",
+                primary.name,
+            ),
+        )
+    } else if min_root.is_some_and(|v| v <= 512) {
         (
             "disk_exhaustion",
             format!(
@@ -818,6 +851,8 @@ pub fn compute_failure_autopsy(
         trailing_peak_swap_mib: peak_swap,
         trailing_min_root_avail_mib: min_root,
         trailing_psi_mem_full_max_pct: max_psi_mem.map(round2),
+        kernel_oom_kills: (total_oom_kills > 0).then_some(total_oom_kills),
+        cgroup_oom_kills: (cgroup_oom > 0).then_some(cgroup_oom),
     })
 }
 
@@ -907,33 +942,138 @@ fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
     era * 146_097 + doe as i64 - 719_468
 }
 
-/// Aggregates per-device block I/O totals across the supplied samples.
+#[derive(Default)]
+struct DiskDevAccum {
+    read_kib: u64,
+    write_kib: u64,
+    read_ops: u64,
+    write_ops: u64,
+    io_ms: u64,
+    read_ms: u64,
+    write_ms: u64,
+}
+
+/// Aggregates per-device block I/O totals and average R/W latencies across the supplied samples.
 #[must_use]
 pub fn aggregate_disk_devices(samples: &[&Sample1Hz], mounts: &[MountInfo]) -> Vec<DiskDevSummary> {
-    let mut totals: BTreeMap<String, (u64, u64, u64, u64, u64)> = BTreeMap::new();
+    let mut totals: BTreeMap<String, DiskDevAccum> = BTreeMap::new();
     for s in samples {
         for d in &s.disk_devs {
-            let entry = totals.entry(d.dev.clone()).or_insert((0, 0, 0, 0, 0));
-            entry.0 = entry.0.saturating_add(d.read_kib);
-            entry.1 = entry.1.saturating_add(d.write_kib);
-            entry.2 = entry.2.saturating_add(d.read_ops);
-            entry.3 = entry.3.saturating_add(d.write_ops);
-            entry.4 = entry.4.saturating_add(d.io_ms);
+            let entry = totals.entry(d.dev.clone()).or_default();
+            entry.read_kib = entry.read_kib.saturating_add(d.read_kib);
+            entry.write_kib = entry.write_kib.saturating_add(d.write_kib);
+            entry.read_ops = entry.read_ops.saturating_add(d.read_ops);
+            entry.write_ops = entry.write_ops.saturating_add(d.write_ops);
+            entry.io_ms = entry.io_ms.saturating_add(d.io_ms);
+            entry.read_ms = entry.read_ms.saturating_add(d.read_ms);
+            entry.write_ms = entry.write_ms.saturating_add(d.write_ms);
         }
     }
     totals
         .into_iter()
-        .map(
-            |(device, (read_kib, write_kib, read_ops, write_ops, io_ms))| DiskDevSummary {
-                transport: resolve_dev_transport(&device, mounts),
-                device,
-                read_mib: round2(read_kib as f64 / 1024.0),
-                write_mib: round2(write_kib as f64 / 1024.0),
-                read_ops,
-                write_ops,
-                io_ms,
-            },
-        )
+        .map(|(device, acc)| DiskDevSummary {
+            transport: resolve_dev_transport(&device, mounts),
+            device,
+            read_mib: round2(acc.read_kib as f64 / 1024.0),
+            write_mib: round2(acc.write_kib as f64 / 1024.0),
+            read_ops: acc.read_ops,
+            write_ops: acc.write_ops,
+            io_ms: acc.io_ms,
+            avg_read_ms: (acc.read_ops > 0 && acc.read_ms > 0)
+                .then(|| round2(acc.read_ms as f64 / acc.read_ops as f64)),
+            avg_write_ms: (acc.write_ops > 0 && acc.write_ms > 0)
+                .then(|| round2(acc.write_ms as f64 / acc.write_ops as f64)),
+        })
+        .collect()
+}
+
+/// Summarizes native linker usage (`ld`, `ld.bfd`, `ld.gold`, `lld`, `ld.lld`, `mold`, `rust-lld`)
+/// and detected `-j<N>` parallelism flags from redacted process spans.
+#[must_use]
+pub fn build_linker_summary(spans: &[ProcessSpan]) -> Option<LinkerSummary> {
+    let mut counts: BTreeMap<String, u64> = BTreeMap::new();
+    let mut jobs_flags: Vec<String> = Vec::new();
+    let mut invocations = 0u32;
+    let mut total_dur_ms = 0u64;
+    let mut total_cpu_ms = 0u64;
+    let mut peak_rss_mib = 0u64;
+
+    for sp in spans {
+        let comm_low = sp.comm.to_ascii_lowercase();
+        let argv_low = sp.argv_redacted.to_ascii_lowercase();
+        let is_linker_comm = matches!(
+            comm_low.as_str(),
+            "ld" | "ld.bfd" | "ld.gold" | "lld" | "ld.lld" | "mold" | "rust-lld"
+        );
+        if is_linker_comm {
+            invocations = invocations.saturating_add(1);
+            total_dur_ms = total_dur_ms.saturating_add(sp.duration_ms);
+            total_cpu_ms = total_cpu_ms.saturating_add(sp.cpu_ms);
+            peak_rss_mib = peak_rss_mib.max(sp.peak_rss_mib);
+            *counts.entry(comm_low).or_insert(0) += sp.duration_ms.max(1);
+        } else if let Some(idx) = argv_low.find("-fuse-ld=") {
+            let rest = &argv_low[idx + "-fuse-ld=".len()..];
+            let name = rest.split_whitespace().next().unwrap_or(rest);
+            if matches!(name, "lld" | "mold" | "gold" | "bfd") {
+                *counts.entry(name.to_string()).or_insert(0) += 1;
+            }
+        }
+        for tok in sp.argv_redacted.split_whitespace() {
+            if let Some(n) = tok.strip_prefix("-j") {
+                if !n.is_empty()
+                    && n.len() <= 4
+                    && n.bytes().all(|b| b.is_ascii_digit())
+                    && !jobs_flags.iter().any(|f| f == tok)
+                    && jobs_flags.len() < 8
+                {
+                    jobs_flags.push(tok.to_string());
+                }
+            }
+        }
+    }
+
+    if counts.is_empty() && jobs_flags.is_empty() {
+        return None;
+    }
+    let dominant_linker = counts
+        .iter()
+        .max_by_key(|(_, w)| **w)
+        .map(|(k, _)| k.clone());
+    let detected_linkers: Vec<String> = counts.into_keys().collect();
+    Some(LinkerSummary {
+        detected_linkers,
+        dominant_linker,
+        link_invocations: invocations,
+        link_duration_ms: total_dur_ms,
+        link_cpu_ms: total_cpu_ms,
+        link_peak_rss_mib: peak_rss_mib,
+        detected_jobs_flags: jobs_flags,
+    })
+}
+
+/// Builds a deduplicated inventory of GitHub Actions and their pinning status from step windows.
+#[must_use]
+pub fn build_action_inventory(windows: &[StepWindow]) -> Vec<ActionRefInfo> {
+    let mut seen: BTreeMap<String, Option<String>> = BTreeMap::new();
+    for w in windows {
+        let Some(ref slug) = w.action_slug else {
+            continue;
+        };
+        if slug.eq_ignore_ascii_case("warmstash/xray") {
+            continue;
+        }
+        seen.entry(slug.clone())
+            .or_insert_with(|| w.action_ref.clone());
+    }
+    seen.into_iter()
+        .map(|(slug, ref_label)| {
+            let is_sha_pinned = ref_label.as_deref() == Some("sha-pinned");
+            ActionRefInfo {
+                slug,
+                ref_label,
+                is_sha_pinned,
+            }
+        })
         .collect()
 }
 

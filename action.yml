@@ -15,9 +15,17 @@ inputs:
     required: false
     default: 'true'
   telemetry-level:
-    description: 'Collection privacy level: standard (default) or minimal (hardware + aggregate 1 Hz metrics only).'
+    description: 'Collection privacy/depth preset: minimal (system only), lite (system + placement + github), standard (default: adds processes + network + workspace), or deep (adds build-tool traces).'
     required: false
     default: 'standard'
+  collect:
+    description: 'Optional collector groups override: delta tokens (+tools,-workspace) applied onto telemetry-level, or explicit comma-separated group list (system,placement,github,processes,network,workspace,tools).'
+    required: false
+    default: ''
+  detect-cloud-metadata:
+    description: 'When true and the placement group is enabled, perform at most one bounded (150ms) DMI-targeted link-local cloud IMDS placement lookup (instance/region/zone only; never credentials).'
+    required: false
+    default: 'true'
   write-summary:
     description: 'Append rendered Markdown report to $GITHUB_STEP_SUMMARY.'
     required: false
@@ -112,6 +120,16 @@ outputs:
     description: 'Number of deterministic diagnostic findings emitted.'
   runner-provider:
     description: 'Detected runner provider (e.g. github-hosted, blacksmith, namespace, runs-on, warpbuild, ubicloud, depot, tenki, self-hosted-aws, or unknown).'
+  cloud-provider:
+    description: 'Detected underlying cloud provider (e.g. aws, azure, gcp, oci, hetzner, digitalocean).'
+  runner-region:
+    description: 'Detected cloud region (e.g. eastus2, us-east-1, eu-central-1).'
+  runner-zone:
+    description: 'Detected cloud availability zone (e.g. us-east-1a, 2).'
+  instance-type:
+    description: 'Detected cloud instance SKU / machine type when exposed by metadata or provider env.'
+  queue-wait-ms:
+    description: 'Milliseconds between GitHub job creation and start when the Jobs API enrichment is enabled.'
 
 runs:
   using: 'node24'

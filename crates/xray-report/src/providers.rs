@@ -7,7 +7,7 @@
 
 use std::collections::BTreeMap;
 
-use xray_protocol::HardwareFingerprint;
+use xray_protocol::{HardwareFingerprint, MachinePlacement, PlacementHintsInput};
 
 /// Detected runner provider identity with confidence and safe provenance tags.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -336,5 +336,395 @@ fn infer_self_hosted_cloud(hw: &HardwareFingerprint) -> Option<(&'static str, St
         Some(("self-hosted-hetzner", tag))
     } else {
         None
+    }
+}
+
+/// Inputs used to resolve build-machine cloud provider, region, zone, and instance placement.
+#[derive(Debug)]
+pub struct PlacementResolveInput<'a> {
+    pub annotations: &'a BTreeMap<String, String>,
+    pub placement_hints: Option<&'a PlacementHintsInput>,
+    pub local_placement: Option<&'a MachinePlacement>,
+    pub provider_region_hints: &'a BTreeMap<String, String>,
+    pub runner_labels: &'a [String],
+    pub runner_provider: Option<&'a str>,
+    pub hardware: &'a HardwareFingerprint,
+}
+
+/// Resolves machine placement using deterministic 6-tier precedence:
+/// 1. Explicit `annotations`
+/// 2. Link-local IMDS (`placement_hints.imds`)
+/// 3. Local `cloud-init` / `/etc/resolv.conf` / firmware (`local_placement`)
+/// 4. Allowlisted provider env values (`provider_region_hints`) & `runner_labels`
+/// 5. DMI / kernel flavor / `runner_provider` cloud inference
+/// 6. Passive CDN headers (`cdn_cf_colo`, `cdn_asn`, `cdn_country`)
+#[must_use]
+pub fn resolve_machine_placement(input: &PlacementResolveInput<'_>) -> Option<MachinePlacement> {
+    let mut out = MachinePlacement::default();
+    let mut has_any = false;
+
+    let set_if_empty = |slot: &mut Option<String>, val: Option<&str>, tolower: bool| -> bool {
+        if slot.is_some() {
+            return false;
+        }
+        let Some(raw) = val.map(str::trim).filter(|s| is_safe_token(s)) else {
+            return false;
+        };
+        *slot = Some(if tolower {
+            raw.to_ascii_lowercase()
+        } else {
+            raw.to_string()
+        });
+        true
+    };
+
+    // Preserve legacy minimal fixtures with zero placement/runner metadata.
+    let has_placement_ann = [
+        "cloud_provider",
+        "region",
+        "zone",
+        "availability_zone",
+        "instance_type",
+        "capacity_type",
+    ]
+    .iter()
+    .any(|k| input.annotations.contains_key(*k));
+    if !has_placement_ann
+        && input.placement_hints.is_none()
+        && input.local_placement.is_none()
+        && input.provider_region_hints.is_empty()
+        && input.runner_labels.is_empty()
+        && input.runner_provider.is_none()
+    {
+        return None;
+    }
+
+    let set_zone_if_empty = |slot: &mut Option<String>, val: Option<&str>| -> bool {
+        if slot.is_some() {
+            return false;
+        }
+        let Some(raw) = val.map(str::trim).filter(|s| is_safe_zone_token(s)) else {
+            return false;
+        };
+        *slot = Some(raw.to_ascii_lowercase());
+        true
+    };
+
+    // 1. Explicit annotations (highest precedence).
+    for (k, tolower) in [
+        ("cloud_provider", true),
+        ("region", true),
+        ("zone", true),
+        ("availability_zone", true),
+        ("instance_type", false),
+        ("capacity_type", true),
+    ] {
+        let Some(v) = input.annotations.get(k) else {
+            continue;
+        };
+        let applied = match k {
+            "cloud_provider" => set_if_empty(&mut out.cloud_provider, Some(v), tolower),
+            "region" => set_if_empty(&mut out.region, Some(v), tolower),
+            "zone" | "availability_zone" => set_zone_if_empty(&mut out.availability_zone, Some(v)),
+            "instance_type" => set_if_empty(&mut out.instance_type, Some(v), tolower),
+            "capacity_type" => set_if_empty(&mut out.capacity_type, Some(v), tolower),
+            _ => false,
+        };
+        if applied {
+            has_any = true;
+            if k == "region" {
+                out.region_source = Some("annotation".to_string());
+                out.confidence = Some("high".to_string());
+            }
+            out.evidence.push(format!("annotation:{k}={}", v.trim()));
+        }
+    }
+
+    // 2. Link-local IMDS (passed from Node pre.ts).
+    if let Some(imds) = input.placement_hints.and_then(|h| h.imds.as_ref()) {
+        if set_if_empty(
+            &mut out.cloud_provider,
+            imds.cloud_provider.as_deref(),
+            true,
+        ) {
+            has_any = true;
+        }
+        if set_if_empty(&mut out.region, imds.region.as_deref(), true) {
+            has_any = true;
+            out.region_source = Some("imds".to_string());
+            out.confidence = Some("high".to_string());
+        }
+        if set_zone_if_empty(
+            &mut out.availability_zone,
+            imds.availability_zone.as_deref(),
+        ) {
+            has_any = true;
+        }
+        if set_if_empty(
+            &mut out.availability_zone_id,
+            imds.availability_zone_id.as_deref(),
+            true,
+        ) {
+            has_any = true;
+        }
+        if set_if_empty(&mut out.instance_type, imds.instance_type.as_deref(), false) {
+            has_any = true;
+        }
+        if set_if_empty(&mut out.capacity_type, imds.capacity_type.as_deref(), true) {
+            has_any = true;
+        }
+        for ev in &imds.evidence {
+            push_unique(&mut out.evidence, ev);
+        }
+    }
+
+    // 3. Local cloud-init / resolv.conf / DMI / NVMe model (captured by `xray init`).
+    if let Some(lp) = input.local_placement {
+        if set_if_empty(&mut out.cloud_provider, lp.cloud_provider.as_deref(), true) {
+            has_any = true;
+        }
+        if set_if_empty(&mut out.region, lp.region.as_deref(), true) {
+            has_any = true;
+            out.region_source.clone_from(&lp.region_source);
+            out.confidence
+                .get_or_insert_with(|| lp.confidence.clone().unwrap_or_else(|| "high".to_string()));
+        }
+        if set_zone_if_empty(&mut out.availability_zone, lp.availability_zone.as_deref()) {
+            has_any = true;
+        }
+        if set_if_empty(&mut out.instance_type, lp.instance_type.as_deref(), false) {
+            has_any = true;
+        }
+        if set_if_empty(&mut out.capacity_type, lp.capacity_type.as_deref(), true) {
+            has_any = true;
+        }
+        for ev in &lp.evidence {
+            push_unique(&mut out.evidence, ev);
+        }
+    }
+
+    // 4a. Allowlisted provider region/instance env values.
+    for (key, raw_val) in input.provider_region_hints {
+        let val = raw_val.trim();
+        if val == "1" || !is_safe_token(val) {
+            continue;
+        }
+        match key.as_str() {
+            "RUNS_ON_AWS_REGION" => {
+                if set_if_empty(&mut out.cloud_provider, Some("aws"), true) {
+                    has_any = true;
+                }
+                if set_if_empty(&mut out.region, Some(val), true) {
+                    has_any = true;
+                    out.region_source = Some("provider_env".to_string());
+                    out.confidence = Some("high".to_string());
+                }
+                push_unique(&mut out.evidence, &format!("env:{key}={val}"));
+            }
+            "RUNS_ON_INSTANCE_TYPE" => {
+                if set_if_empty(&mut out.cloud_provider, Some("aws"), true) {
+                    has_any = true;
+                }
+                if set_if_empty(&mut out.instance_type, Some(val), false) {
+                    has_any = true;
+                }
+                push_unique(&mut out.evidence, &format!("env:{key}={val}"));
+            }
+            "BLACKSMITH_REGION" | "WARPBUILD_REGION" | "NSC_REGION" | "DEPOT_REGION"
+            | "UBICLOUD_REGION" => {
+                if set_if_empty(&mut out.region, Some(val), true) {
+                    has_any = true;
+                    out.region_source = Some("provider_env".to_string());
+                    out.confidence = Some("high".to_string());
+                }
+                push_unique(&mut out.evidence, &format!("env:{key}={val}"));
+            }
+            _ => {}
+        }
+    }
+
+    // 4b. Jobs API `runner_labels` region patterns (e.g. `runs-on=...,region=us-east-1`, `ubicloud-standard-4-eu-central-1`).
+    for label in input.runner_labels {
+        let low = label.trim().to_ascii_lowercase();
+        if let Some(region) = extract_region_from_label(&low) {
+            if set_if_empty(&mut out.region, Some(region), true) {
+                has_any = true;
+                out.region_source = Some("runner_label".to_string());
+                out.confidence = Some("high".to_string());
+                push_unique(&mut out.evidence, &format!("label_region:{region}"));
+            }
+        }
+    }
+
+    // 5. Fallback cloud inference from DMI / kernel flavor / runner_provider.
+    if out.cloud_provider.is_none() {
+        if let Some((cloud, tag)) =
+            infer_cloud_from_hw_and_provider(input.hardware, input.runner_provider)
+        {
+            out.cloud_provider = Some(cloud.to_string());
+            out.confidence.get_or_insert_with(|| "medium".to_string());
+            push_unique(&mut out.evidence, &tag);
+            has_any = true;
+        }
+    }
+
+    // 6. Passive CDN headers (free CF-Ray colo + Transform-Rule ASN/country).
+    if let Some(hints) = input.placement_hints {
+        if set_if_empty(&mut out.cf_colo, hints.cdn_cf_colo.as_deref(), false) {
+            if let Some(upper) = out.cf_colo.as_deref().map(str::to_ascii_uppercase) {
+                push_unique(&mut out.evidence, &format!("cdn:colo={upper}"));
+                out.cf_colo = Some(upper);
+            }
+            has_any = true;
+        }
+        if out.asn.is_none() {
+            if let Some(asn) = hints.cdn_asn.filter(|&a| a > 0) {
+                out.asn = Some(asn);
+                push_unique(&mut out.evidence, &format!("cdn:asn={asn}"));
+                has_any = true;
+                if out.cloud_provider.is_none() {
+                    if let Some(cloud) = infer_cloud_from_asn(asn) {
+                        out.cloud_provider = Some(cloud.to_string());
+                        out.confidence.get_or_insert_with(|| "medium".to_string());
+                        push_unique(&mut out.evidence, &format!("asn:{asn}->{cloud}"));
+                    }
+                }
+            }
+        }
+        if set_if_empty(&mut out.country, hints.cdn_country.as_deref(), false) {
+            if let Some(upper) = out.country.as_deref().map(str::to_ascii_uppercase) {
+                out.country = Some(upper);
+            }
+            has_any = true;
+        }
+    }
+
+    has_any.then_some(out)
+}
+
+fn push_unique(vec: &mut Vec<String>, item: &str) {
+    if !item.is_empty() && vec.len() < 24 && !vec.iter().any(|e| e == item) {
+        vec.push(item.to_string());
+    }
+}
+
+fn is_safe_token(raw: &str) -> bool {
+    let len = raw.len();
+    (2..=48).contains(&len)
+        && raw.as_bytes()[0].is_ascii_alphanumeric()
+        && raw
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+fn is_safe_zone_token(raw: &str) -> bool {
+    let len = raw.len();
+    (1..=48).contains(&len)
+        && raw.as_bytes()[0].is_ascii_alphanumeric()
+        && raw
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+fn extract_region_from_label(low: &str) -> Option<&str> {
+    const KNOWN_REGIONS: &[&str] = &[
+        "us-east-1",
+        "us-east-2",
+        "us-west-1",
+        "us-west-2",
+        "eu-west-1",
+        "eu-west-2",
+        "eu-west-3",
+        "eu-central-1",
+        "eu-central-2",
+        "eu-north-1",
+        "ap-southeast-1",
+        "ap-southeast-2",
+        "ap-northeast-1",
+        "ap-south-1",
+        "eastus2",
+        "eastus",
+        "westus2",
+        "westus3",
+        "centralus",
+        "westeurope",
+        "northeurope",
+        "fsn1",
+        "nbg1",
+        "hel1",
+        "ash",
+        "hil",
+        "sin",
+    ];
+    if let Some(idx) = low.find("region=") {
+        let rest = &low[idx + "region=".len()..];
+        let val = rest.split(['/', ',', ';', ' ']).next().unwrap_or(rest);
+        if is_safe_token(val) {
+            return Some(val);
+        }
+    }
+    for &region in KNOWN_REGIONS {
+        if low.ends_with(&format!("-{region}")) || low.ends_with(&format!("_{region}")) {
+            return Some(region);
+        }
+    }
+    None
+}
+
+fn infer_cloud_from_hw_and_provider(
+    hw: &HardwareFingerprint,
+    runner_provider: Option<&str>,
+) -> Option<(&'static str, String)> {
+    if let Some(ref flavor) = hw.kernel_cloud_flavor {
+        let cloud = match flavor.as_str() {
+            "azure" => Some("azure"),
+            "aws" => Some("aws"),
+            "gcp" => Some("gcp"),
+            "oci" => Some("oci"),
+            _ => None,
+        };
+        if let Some(c) = cloud {
+            return Some((c, format!("kernel:{flavor}")));
+        }
+    }
+    if let Some((self_id, tag)) = infer_self_hosted_cloud(hw) {
+        let cloud = match self_id {
+            "self-hosted-aws" => Some("aws"),
+            "self-hosted-gcp" => Some("gcp"),
+            "self-hosted-azure" => Some("azure"),
+            "self-hosted-hetzner" => Some("hetzner"),
+            _ => None,
+        };
+        if let Some(c) = cloud {
+            return Some((c, tag));
+        }
+    }
+    if runner_provider == Some("github-hosted") {
+        if hw.os_family.eq_ignore_ascii_case("linux") {
+            return Some(("azure", "provider:github-hosted-linux".to_string()));
+        }
+        if hw.os_family.eq_ignore_ascii_case("darwin") {
+            return Some(("apple", "provider:github-hosted-macos".to_string()));
+        }
+    }
+    if runner_provider == Some("runs-on") {
+        return Some(("aws", "provider:runs-on".to_string()));
+    }
+    None
+}
+
+/// Maps well-known cloud ASNs to canonical cloud provider slugs.
+#[must_use]
+pub const fn infer_cloud_from_asn(asn: u32) -> Option<&'static str> {
+    match asn {
+        8075 => Some("azure"),
+        16509 | 14618 => Some("aws"),
+        15169 | 396_982 => Some("gcp"),
+        24940 => Some("hetzner"),
+        31898 => Some("oci"),
+        16276 => Some("ovh"),
+        14061 => Some("digitalocean"),
+        20473 => Some("vultr"),
+        _ => None,
     }
 }

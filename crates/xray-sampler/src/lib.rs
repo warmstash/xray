@@ -30,7 +30,10 @@ pub enum SamplerError {
 
 pub use daemon::{run_sampler_daemon, DaemonConfig};
 pub use hardware::{
-    capture_init_state, load_init_state, read_allowed_whole_block_devs, write_json_atomic,
+    capture_init_state, capture_init_state_with_groups, load_init_state,
+    read_allowed_whole_block_devs, write_json_atomic,
 };
 pub use process_tree::ProcessTreeTracker;
-pub use redactor::{extract_action_slug, redact_argv, redact_cmdline_bytes};
+pub use redactor::{
+    extract_action_slug, extract_action_slug_and_ref, redact_argv, redact_cmdline_bytes,
+};

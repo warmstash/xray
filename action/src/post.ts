@@ -1,3 +1,3 @@
-import { runPost } from "./lifecycle";
+import { runPost } from "./lifecycle-post";
 
 void runPost();

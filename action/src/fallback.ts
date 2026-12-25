@@ -1,9 +1,11 @@
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import type { ApiStepsInput } from "./api";
 import type { ActionConfig } from "./config";
 import { resolveOutputPaths } from "./config";
 import * as core from "./core";
+import type { PlacementHintsPayload } from "./placement";
 
 export interface FallbackInit {
   osFamily: "darwin" | "windows";
@@ -16,13 +18,13 @@ export interface FallbackInit {
   preStartedAtMs: number;
 }
 
-function osFamilyOf(platform: NodeJS.Platform): "darwin" | "windows" {
-  return platform === "darwin" ? "darwin" : "windows";
-}
+const initPath = (dir: string) => path.join(dir, "fallback-init.json");
 
-function fallbackInitPath(stateDir: string): string {
-  return path.join(stateDir, "fallback-init.json");
-}
+const setOutputs = (pairs: Array<[string, string | number | undefined | null]>) => {
+  for (const [k, v] of pairs) {
+    if (v !== undefined && v !== null && v !== "") core.setOutput(k, String(v));
+  }
+};
 
 export function runFallbackPre(
   stateDir: string,
@@ -33,24 +35,22 @@ export function runFallbackPre(
   const cpus = os.cpus();
   const nowMs = Date.now();
   const info: FallbackInit = {
-    osFamily: osFamilyOf(platform),
+    osFamily: platform === "darwin" ? "darwin" : "windows",
     arch,
     cpuModel: cpus[0]?.model?.trim() || `${platform}-${arch}`,
     cpuCores: Math.max(1, cpus.length),
-    memTotalMib: Math.floor(os.totalmem() / (1024 * 1024)),
+    memTotalMib: Math.floor(os.totalmem() / 1_048_576),
     kernelRelease: os.release(),
     preStartedAtUtc: new Date(nowMs).toISOString(),
     preStartedAtMs: nowMs,
   };
-  fs.writeFileSync(fallbackInitPath(stateDir), JSON.stringify(info), "utf8");
+  fs.writeFileSync(initPath(stateDir), JSON.stringify(info), "utf8");
   return info;
 }
 
 export function readFallbackInit(stateDir: string): FallbackInit | null {
   try {
-    return JSON.parse(
-      fs.readFileSync(fallbackInitPath(stateDir), "utf8"),
-    ) as FallbackInit;
+    return JSON.parse(fs.readFileSync(initPath(stateDir), "utf8")) as FallbackInit;
   } catch {
     return null;
   }
@@ -65,24 +65,34 @@ export interface HardwareOutputs {
   cpuSkuTier: string;
   rootDiskTransport: string;
   hasEphemeralMnt: boolean;
+  cloudProvider?: string;
+  runnerRegion?: string;
+  runnerZone?: string;
+  instanceType?: string;
+  queueWaitMs?: number;
 }
 
 export function emitHardwareOutputs(hw: HardwareOutputs): void {
-  core.setOutput("cpu-model", hw.cpuModel);
-  core.setOutput("cpu-cores", String(hw.cpuCores));
-  core.setOutput("root-disk", hw.rootDisk);
-  core.setOutput("kernel-version", hw.kernelVersion);
-  core.setOutput("cpu-sku-key", hw.cpuSkuKey);
-  core.setOutput("cpu-sku-tier", hw.cpuSkuTier);
-  core.setOutput("root-disk-transport", hw.rootDiskTransport);
-  core.setOutput("has-ephemeral-mnt", hw.hasEphemeralMnt ? "true" : "false");
+  setOutputs([
+    ["cpu-model", hw.cpuModel],
+    ["cpu-cores", hw.cpuCores],
+    ["root-disk", hw.rootDisk],
+    ["kernel-version", hw.kernelVersion],
+    ["cpu-sku-key", hw.cpuSkuKey],
+    ["cpu-sku-tier", hw.cpuSkuTier],
+    ["root-disk-transport", hw.rootDiskTransport],
+    ["has-ephemeral-mnt", hw.hasEphemeralMnt ? "true" : "false"],
+    ["cloud-provider", hw.cloudProvider],
+    ["runner-region", hw.runnerRegion],
+    ["runner-zone", hw.runnerZone],
+    ["instance-type", hw.instanceType],
+    ["queue-wait-ms", hw.queueWaitMs],
+  ]);
 }
 
 export function runFallbackMain(stateDir: string): void {
   const init = readFallbackInit(stateDir);
-  if (!init) {
-    return;
-  }
+  if (!init) return;
   emitHardwareOutputs({
     cpuModel: init.cpuModel,
     cpuCores: init.cpuCores,
@@ -98,52 +108,94 @@ export function runFallbackMain(stateDir: string): void {
   );
 }
 
-function inferFallbackProvider(runnerEnv: string | undefined, runnerName: string | undefined): {
-  provider: string;
-  confidence: string;
-  evidence: string[];
-} | null {
+const KNOWN_PROVIDERS =
+  "blacksmith:blacksmith nscloud:namespace namespace:namespace runs-on:runs-on warpbuild:warpbuild ubicloud:ubicloud depot:depot tenki:tenki buildjet:buildjet cirrus:cirrus".split(
+    " ",
+  );
+
+function inferFallbackProvider(runnerEnv?: string, runnerName?: string) {
   const env = runnerEnv?.trim().toLowerCase() ?? "";
   const name = runnerName?.trim() ?? "";
-  const lowName = name.toLowerCase();
-  if (lowName.startsWith("github actions")) {
+  const low = name.toLowerCase();
+  if (low.startsWith("github actions")) {
     return { provider: "github-hosted", confidence: "high", evidence: [`runner_name:${name}`] };
   }
-  const known: Array<[string, string]> = [
-    ["blacksmith", "blacksmith"],
-    ["nscloud", "namespace"],
-    ["namespace", "namespace"],
-    ["runs-on", "runs-on"],
-    ["warpbuild", "warpbuild"],
-    ["ubicloud", "ubicloud"],
-    ["depot", "depot"],
-    ["tenki", "tenki"],
-    ["buildjet", "buildjet"],
-    ["cirrus", "cirrus"],
-  ];
-  for (const [needle, id] of known) {
-    if (lowName.includes(needle)) {
+  for (const pair of KNOWN_PROVIDERS) {
+    const [needle, id] = pair.split(":");
+    if (needle && id && low.includes(needle)) {
       return { provider: id, confidence: "medium", evidence: [`runner_name:${name}`] };
     }
   }
-  if (env === "github-hosted") {
+  if (env === "github-hosted" || env === "self-hosted") {
     return {
-      provider: "github-hosted",
-      confidence: "high",
-      evidence: ["env:RUNNER_ENVIRONMENT=github-hosted"],
-    };
-  }
-  if (env === "self-hosted") {
-    return {
-      provider: "self-hosted",
-      confidence: "medium",
-      evidence: ["env:RUNNER_ENVIRONMENT=self-hosted"],
+      provider: env,
+      confidence: env === "github-hosted" ? "high" : "medium",
+      evidence: [`env:RUNNER_ENVIRONMENT=${env}`],
     };
   }
   return null;
 }
 
-export function runFallbackPost(stateDir: string, config: ActionConfig): string[] {
+const ZERO_STEP = {
+  sample_count: 0,
+  avg_active_cores: 0,
+  p95_active_cores: 0,
+  max_single_core_pct: 0,
+  cpu_user_pct: 0,
+  cpu_sys_pct: 0,
+  cpu_iowait_pct: 0,
+  cpu_steal_pct: 0,
+  peak_mem_used_mib: 0,
+  min_mem_avail_mib: 0,
+  peak_swap_used_mib: 0,
+  disk_read_mib: 0,
+  disk_write_mib: 0,
+  disk_io_util_avg_pct: 0,
+  net_rx_mib: 0,
+  net_tx_mib: 0,
+  bottleneck_badge: "none",
+};
+
+function statRootMount() {
+  try {
+    const st = fs.statfsSync("/");
+    const b = Number(st.bsize);
+    const total = Math.floor((Number(st.blocks) * b) / 1_048_576);
+    const avail = Math.floor((Number(st.bavail) * b) / 1_048_576);
+    const inodes = Number(st.files);
+    const free = Number(st.ffree);
+    return {
+      path: "/",
+      dev_id: 0,
+      transport: "unknown",
+      total_mib: total,
+      start_avail_mib: avail,
+      min_avail_mib: avail,
+      end_avail_mib: avail,
+      ...(inodes > 0
+        ? {
+            inodes_total: inodes,
+            start_avail_inodes: free,
+            min_avail_inodes: free,
+            end_avail_inodes: free,
+          }
+        : {}),
+    };
+  } catch {
+    return null;
+  }
+}
+
+export interface FallbackPostExtras {
+  apiSteps?: ApiStepsInput | null;
+  placementHints?: PlacementHintsPayload | null;
+}
+
+export function runFallbackPost(
+  stateDir: string,
+  config: ActionConfig,
+  extras: FallbackPostExtras = {},
+): string[] {
   const init = readFallbackInit(stateDir);
   if (!init) {
     core.info("xray: fallback-init.json missing; skipping fallback summary");
@@ -151,38 +203,71 @@ export function runFallbackPost(stateDir: string, config: ActionConfig): string[
   }
   const endedMs = Date.now();
   const durationMs = Math.max(0, endedMs - init.preStartedAtMs);
-  const { reportJsonPath, reportMdPath } = resolveOutputPaths(
-    stateDir,
-    config.reportPath,
-  );
-  const runnerEnv = process.env["RUNNER_ENVIRONMENT"]?.trim() || null;
-  const runnerName = process.env["RUNNER_NAME"]?.trim() || null;
-  const detected = inferFallbackProvider(runnerEnv ?? undefined, runnerName ?? undefined);
+  const { reportJsonPath, reportMdPath } = resolveOutputPaths(stateDir, config.reportPath);
+  const env = process.env;
+  const runnerEnv = env["RUNNER_ENVIRONMENT"]?.trim() || undefined;
+  const detected = inferFallbackProvider(runnerEnv, env["RUNNER_NAME"]);
+  const api = extras.apiSteps ?? null;
+  const h = extras.placementHints ?? null;
+  const queueWaitMs =
+    api?.created_at && api.started_at
+      ? Math.max(0, Date.parse(api.started_at) - Date.parse(api.created_at))
+      : undefined;
+  const validQueue =
+    queueWaitMs !== undefined && Number.isFinite(queueWaitMs) ? queueWaitMs : undefined;
 
+  const placement =
+    h && (h.imds || h.cdn_cf_colo || h.cdn_asn || h.cdn_country)
+      ? {
+          ...h.imds,
+          ...(h.cdn_cf_colo ? { cf_colo: h.cdn_cf_colo } : {}),
+          ...(h.cdn_asn ? { asn: h.cdn_asn } : {}),
+          ...(h.cdn_country ? { country: h.cdn_country } : {}),
+        }
+      : undefined;
+
+  const steps = (api?.steps ?? []).map((st, index) => {
+    const s = st.started_at ? Math.max(0, Date.parse(st.started_at) - init.preStartedAtMs) : 0;
+    const e = st.completed_at ? Math.max(s, Date.parse(st.completed_at) - init.preStartedAtMs) : s;
+    return {
+      ...ZERO_STEP,
+      index,
+      api_step_number: st.number,
+      name: st.name,
+      name_source: "github_api",
+      bucket: "other",
+      conclusion: st.conclusion ?? null,
+      start_ms: Number.isFinite(s) ? s : 0,
+      end_ms: Number.isFinite(e) ? e : 0,
+      duration_ms: Number.isFinite(s) && Number.isFinite(e) ? e - s : 0,
+      skipped: st.conclusion === "skipped",
+    };
+  });
+
+  const rootMount = statRootMount();
   const report = {
     schema_version: "1.0",
     xray_version: "1.0.0",
     telemetry_level: config.telemetryLevel,
+    telemetry_groups: config.enabledGroups,
     run_context: {
-      repository: process.env["GITHUB_REPOSITORY"] || null,
-      repository_id: null,
-      workflow: process.env["GITHUB_WORKFLOW"] || null,
-      job_id_hint: process.env["GITHUB_JOB"] || null,
-      job_name: null,
-      run_id: process.env["GITHUB_RUN_ID"]
-        ? Number.parseInt(process.env["GITHUB_RUN_ID"], 10) || null
-        : null,
-      run_attempt: process.env["GITHUB_RUN_ATTEMPT"]
-        ? Number.parseInt(process.env["GITHUB_RUN_ATTEMPT"], 10) || null
-        : null,
-      event_name: process.env["GITHUB_EVENT_NAME"] || null,
-      git_ref: process.env["GITHUB_REF"] || null,
-      runner_name: process.env["RUNNER_NAME"] || null,
-      runner_os: process.env["RUNNER_OS"] || init.osFamily,
-      runner_arch: process.env["RUNNER_ARCH"] || init.arch,
-      runner_image_os: process.env["ImageOS"] || null,
-      runner_image_version: process.env["ImageVersion"] || null,
+      repository: env["GITHUB_REPOSITORY"],
+      workflow: env["GITHUB_WORKFLOW"],
+      job_id_hint: env["GITHUB_JOB"],
+      job_name: api?.job_name,
+      run_id: Number.parseInt(env["GITHUB_RUN_ID"] || "", 10) || undefined,
+      run_attempt: Number.parseInt(env["GITHUB_RUN_ATTEMPT"] || "", 10) || undefined,
+      event_name: env["GITHUB_EVENT_NAME"],
+      git_ref: env["GITHUB_REF"],
+      runner_name: env["RUNNER_NAME"],
+      runner_os: env["RUNNER_OS"] || init.osFamily,
+      runner_arch: env["RUNNER_ARCH"] || init.arch,
+      runner_image_os: env["ImageOS"],
+      runner_image_version: env["ImageVersion"],
       runner_environment: runnerEnv,
+      ...(api?.runner_labels?.length ? { runner_labels: api.runner_labels } : {}),
+      ...(api?.runner_group ? { runner_group: api.runner_group } : {}),
+      ...(validQueue !== undefined ? { queue_wait_ms: validQueue } : {}),
       ...(detected
         ? {
             runner_provider: detected.provider,
@@ -190,7 +275,7 @@ export function runFallbackPost(stateDir: string, config: ActionConfig): string[
             runner_provider_evidence: detected.evidence,
           }
         : {}),
-      step_name_source: "fallback",
+      step_name_source: api ? "github_api" : "fallback",
       pre_started_at_utc: init.preStartedAtUtc,
       post_ended_at_utc: new Date(endedMs).toISOString(),
       job_duration_ms: durationMs,
@@ -198,41 +283,18 @@ export function runFallbackPost(stateDir: string, config: ActionConfig): string[
     hardware: {
       os_family: init.osFamily,
       arch: init.arch,
-      cpu_vendor: null,
       cpu_model: init.cpuModel,
-      cpu_sku_key: null,
-      cpu_sku_tier: null,
-      cpu_reference_index: null,
       logical_cpus: init.cpuCores,
-      physical_cores: null,
-      hypervisor: null,
-      dmi_sys_vendor: null,
-      dmi_product_name: null,
-      dmi_bios_version: null,
       kernel_release: init.kernelRelease,
-      kernel_advisories: [],
       mem_total_mib: init.memTotalMib,
-      swap_total_mib: 0,
-      erofs_loaded: false,
-      overlay_loaded: false,
-      psi_available: false,
-      region_hint: null,
-      asn_hint: null,
     },
+    ...(placement ? { placement } : {}),
     storage: {
-      mounts: [],
-      workspace_mount_path: null,
-      workspace_dev_id: null,
-      tmp_dev_id: null,
-      shm_dev_id: null,
-      cross_device_workspace_tmp: false,
-      network_interfaces: [],
+      mounts: rootMount ? [rootMount] : [],
+      ...(rootMount ? { workspace_mount_path: "/" } : {}),
     },
     samples: [],
-    steps: [],
-    process_spans: [],
-    workspace_forensics: null,
-    amdahl: null,
+    steps,
     findings: [],
     collector_meta: {
       sample_interval_ms: config.sampleIntervalMs,
@@ -240,33 +302,21 @@ export function runFallbackPost(stateDir: string, config: ActionConfig): string[
       samples_collected: 0,
       samples_dropped: 0,
       process_spans_total: 0,
-      process_spans_capped: false,
       sampler_cpu_ms: 0,
       sampler_cpu_pct: 0,
       sampler_peak_rss_kib: 0,
-      forensics_ms: 0,
-      warnings: [
-        "1 Hz /proc + PSI profiling is Linux-only in warmstash/xray v1",
-      ],
+      warnings: ["1 Hz /proc + PSI profiling is Linux-only in warmstash/xray v1"],
     },
   };
 
-  const escapeMdPlain = (raw: string): string =>
-    raw
-      .replace(/[\r\n\t]/g, " ")
-      .replace(/`/g, "'")
-      .replace(/</g, "&lt;")
-      .replace(/>/g, "&gt;")
-      .trim();
-  const title = escapeMdPlain(config.summaryTitle || "warmstash/xray · Job Flight Recorder");
-  const durSecs = (durationMs / 1000).toFixed(1);
-  const ramGib = (init.memTotalMib / 1024).toFixed(1);
+  const esc = (raw: string) =>
+    raw.replace(/[\r\n\t]/g, " ").replace(/`/g, "'").replace(/</g, "&lt;").replace(/>/g, "&gt;").trim();
   const md = [
-    `## ${title}`,
+    `## ${esc(config.summaryTitle || "warmstash/xray · Job Flight Recorder")}`,
     "",
-    `- **Platform:** \`${escapeMdPlain(init.osFamily)}\` (\`${escapeMdPlain(init.arch)}\`) · **Duration:** \`${durSecs}s\``,
-    `- **CPU:** \`${escapeMdPlain(init.cpuModel)}\` · \`${init.cpuCores}\` vCPU · **RAM:** \`${ramGib} GiB\``,
-    `- **Kernel/OS Release:** \`${escapeMdPlain(init.kernelRelease)}\``,
+    `- **Platform:** \`${esc(init.osFamily)}\` (\`${esc(init.arch)}\`) · **Duration:** \`${(durationMs / 1000).toFixed(1)}s\``,
+    `- **CPU:** \`${esc(init.cpuModel)}\` · \`${init.cpuCores}\` vCPU · **RAM:** \`${(init.memTotalMib / 1024).toFixed(1)} GiB\``,
+    `- **Kernel/OS Release:** \`${esc(init.kernelRelease)}\``,
     "",
     "> [!NOTE]",
     "> 1 Hz `/proc`, PSI, disk, network, and process-tree profiling are Linux-only in `warmstash/xray` v1. This matrix runner emitted a basic hardware and duration card without failing the job.",
@@ -277,9 +327,7 @@ export function runFallbackPost(stateDir: string, config: ActionConfig): string[
   fs.mkdirSync(path.dirname(reportMdPath), { recursive: true });
   fs.writeFileSync(reportJsonPath, JSON.stringify(report), "utf8");
   fs.writeFileSync(reportMdPath, md, "utf8");
-  if (config.writeSummary) {
-    core.appendSummary(md);
-  }
+  if (config.writeSummary) core.appendSummary(md);
 
   emitHardwareOutputs({
     cpuModel: init.cpuModel,
@@ -290,16 +338,23 @@ export function runFallbackPost(stateDir: string, config: ActionConfig): string[
     cpuSkuTier: "unknown",
     rootDiskTransport: "unknown",
     hasEphemeralMnt: false,
+    cloudProvider: placement?.cloud_provider,
+    runnerRegion: placement?.region,
+    runnerZone: placement?.availability_zone,
+    instanceType: placement?.instance_type,
+    queueWaitMs: validQueue,
   });
-  core.setOutput("report-json-path", reportJsonPath);
-  core.setOutput("report-md-path", reportMdPath);
-  core.setOutput("avg-active-cores", "0");
-  core.setOutput("peak-mem-used-mib", "0");
-  core.setOutput("min-root-avail-mib", "0");
-  core.setOutput("net-rx-mib", "0");
-  core.setOutput("net-tx-mib", "0");
-  core.setOutput("top-bottleneck", "none");
-  core.setOutput("findings-count", "0");
-  core.setOutput("runner-provider", detected?.provider ?? "unknown");
+  setOutputs([
+    ["report-json-path", reportJsonPath],
+    ["report-md-path", reportMdPath],
+    ["avg-active-cores", 0],
+    ["peak-mem-used-mib", 0],
+    ["min-root-avail-mib", rootMount?.min_avail_mib ?? 0],
+    ["net-rx-mib", 0],
+    ["net-tx-mib", 0],
+    ["top-bottleneck", "none"],
+    ["findings-count", 0],
+    ["runner-provider", detected?.provider ?? "unknown"],
+  ]);
   return [reportJsonPath, reportMdPath];
 }

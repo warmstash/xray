@@ -48,6 +48,17 @@ fn base_hw(logical_cpus: u32, mem_total_mib: u64) -> HardwareFingerprint {
         psi_available: true,
         region_hint: None,
         asn_hint: None,
+        dmi_chassis_asset_tag: None,
+        dmi_board_vendor: None,
+        cpu_isa_flags: Vec::new(),
+        cpu_l2_cache_kib: None,
+        cpu_l3_cache_kib: None,
+        numa_nodes: None,
+        smt_active: None,
+        cpu_max_mhz: None,
+        cpu_cur_mhz: None,
+        in_container: false,
+        kernel_cloud_flavor: None,
     }
 }
 
@@ -67,6 +78,13 @@ fn base_storage() -> StorageTopology {
             end_avail_mib: 50_100,
             rotational: None,
             scheduler: None,
+            mount_options: Vec::new(),
+            block_model: None,
+            queue_nr_requests: None,
+            inodes_total: None,
+            start_avail_inodes: None,
+            min_avail_inodes: None,
+            end_avail_inodes: None,
         }],
         workspace_mount_path: Some("/".to_string()),
         workspace_dev_id: Some(2049),
@@ -110,6 +128,24 @@ fn make_sample(t_ms: u64, active_cores: f64, mem_used_mib: u64, mem_avail_mib: u
         mnt_avail_mib: None,
         disk_devs: Vec::new(),
         net_ifaces: Vec::new(),
+        procs_running: None,
+        procs_blocked: None,
+        ctxt_per_s: None,
+        forks_per_s: None,
+        oom_kills_delta: None,
+        pswpin_per_s: None,
+        pswpout_per_s: None,
+        pgmajfault_per_s: None,
+        allocstall_delta: None,
+        fd_allocated: None,
+        fd_max: None,
+        cgroup_throttled_ms_delta: None,
+        cgroup_mem_current_mib: None,
+        tcp_retrans_delta: None,
+        tcp_out_segs_delta: None,
+        tcp_in_errs_delta: None,
+        sockets_used: None,
+        tcp_inuse: None,
     }
 }
 
@@ -170,11 +206,14 @@ fn empty_report(logical_cpus: u32, mem_total_mib: u64) -> xray_protocol::XrayRep
         schema_version: SCHEMA_VERSION.to_string(),
         xray_version: "0.1.0".to_string(),
         telemetry_level: TelemetryLevel::Standard,
+        telemetry_groups: Vec::new(),
         pre_started_at_utc: "2026-12-19T12:00:00.000Z".to_string(),
         pre_started_at_ms: 1_797_681_600_000,
         runner_worker_pid: None,
         excluded_pids: Vec::new(),
         hardware: base_hw(logical_cpus, mem_total_mib),
+        cgroup: None,
+        local_placement: None,
         storage: base_storage(),
     };
     let sampler_output = SamplerRunOutput {
@@ -184,6 +223,9 @@ fn empty_report(logical_cpus: u32, mem_total_mib: u64) -> xray_protocol::XrayRep
         step_windows: Vec::new(),
         process_spans: Vec::new(),
         mount_avail: Vec::new(),
+        cgroup_end: None,
+        network_health: None,
+        total_oom_kills: 0,
         collector_meta: CollectorMeta {
             sample_interval_ms: 1000,
             proc_poll_interval_ms: 250,
@@ -208,6 +250,8 @@ fn empty_report(logical_cpus: u32, mem_total_mib: u64) -> xray_protocol::XrayRep
         annotations: BTreeMap::new(),
         context: RunContextInput::default(),
         post_ended_at_utc: Some("2026-12-19T12:01:40.000Z".to_string()),
+        placement_hints: None,
+        tool_traces: None,
     })
 }
 
@@ -447,9 +491,15 @@ fn rules_001_through_008_trigger_and_guard_properly() {
             commit_count_capped: Some(500),
             fetch_depth_zero_suspected: true,
             checkout_step_ms: Some(12_000),
+            pack_bytes: None,
+            lfs_bytes: None,
+            has_submodules: false,
+            tracked_file_count: None,
         }),
         mtime: None,
         cache_dirs: Vec::new(),
+        stack_tags: Vec::new(),
+        tool_cache_versions: Vec::new(),
     });
     assert!(evaluate_findings(&r4).iter().any(|f| f.id == "XRAY-004"));
 
@@ -467,6 +517,8 @@ fn rules_001_through_008_trigger_and_guard_properly() {
             uniform_reset_detected: true,
         }),
         cache_dirs: Vec::new(),
+        stack_tags: Vec::new(),
+        tool_cache_versions: Vec::new(),
     });
     // JS-only guard: does NOT fire without native build tool.
     r5.process_spans = vec![ProcessSpan {
@@ -483,6 +535,7 @@ fn rules_001_through_008_trigger_and_guard_properly() {
         read_mib: 1.0,
         write_mib: 1.0,
         truncated: false,
+        threads: None,
     }];
     assert!(!evaluate_findings(&r5).iter().any(|f| f.id == "XRAY-005"));
     r5.process_spans[0].comm = "cargo".to_string();
@@ -506,6 +559,8 @@ fn rules_001_through_008_trigger_and_guard_properly() {
             file_count: 1,
             truncated: false,
         }],
+        stack_tags: Vec::new(),
+        tool_cache_versions: Vec::new(),
     });
     assert!(evaluate_findings(&r6).iter().any(|f| f.id == "XRAY-006"));
     r6.workspace_forensics.as_mut().unwrap().truncated = true;
@@ -548,6 +603,13 @@ fn rules_001_through_008_trigger_and_guard_properly() {
         end_avail_mib: 95_000,
         rotational: None,
         scheduler: None,
+        mount_options: Vec::new(),
+        block_model: None,
+        queue_nr_requests: None,
+        inodes_total: None,
+        start_avail_inodes: None,
+        min_avail_inodes: None,
+        end_avail_inodes: None,
     });
     r8.samples = vec![make_sample(1000, 1.0, 2000, 14_000)];
     assert!(!evaluate_findings(&r8).iter().any(|f| f.id == "XRAY-008"));
@@ -570,6 +632,7 @@ fn step_alignment_overlays_api_names_and_falls_back() {
             start_time_ticks: 10,
             label: "actions/checkout".to_string(),
             action_slug: Some("actions/checkout".to_string()),
+            action_ref: None,
             kind: StepWindowKind::JsAction,
             start_ms: 1_000,
             end_ms: Some(11_000),
@@ -581,6 +644,7 @@ fn step_alignment_overlays_api_names_and_falls_back() {
             start_time_ticks: 20,
             label: "run: shell".to_string(),
             action_slug: None,
+            action_ref: None,
             kind: StepWindowKind::ShellRun,
             start_ms: 12_000,
             end_ms: Some(22_000),
@@ -591,49 +655,51 @@ fn step_alignment_overlays_api_names_and_falls_back() {
         job_name: Some("CI".to_string()),
         runner_labels: Vec::new(),
         runner_group: None,
-        steps: vec![
-            ApiStepRecord {
-                number: 1,
-                name: "Set up job".to_string(),
-                status: Some("completed".to_string()),
-                conclusion: Some("success".to_string()),
-                started_at_ms: Some(base_ms),
-                completed_at_ms: Some(base_ms + 900),
-                started_at: None,
-                completed_at: None,
-            },
-            ApiStepRecord {
-                number: 2,
-                name: "Pre warmstash/xray@v1".to_string(),
-                status: Some("completed".to_string()),
-                conclusion: Some("success".to_string()),
-                started_at_ms: Some(base_ms + 900),
-                completed_at_ms: Some(base_ms + 1_000),
-                started_at: None,
-                completed_at: None,
-            },
-            ApiStepRecord {
-                number: 3,
-                name: "Checkout repo".to_string(),
-                status: Some("completed".to_string()),
-                conclusion: Some("success".to_string()),
-                started_at_ms: Some(base_ms + 1_200),
-                completed_at_ms: Some(base_ms + 10_800),
-                started_at: None,
-                completed_at: None,
-            },
-            ApiStepRecord {
-                number: 4,
-                name: "Run tests".to_string(),
-                status: Some("completed".to_string()),
-                conclusion: Some("success".to_string()),
-                started_at_ms: Some(base_ms + 12_100),
-                completed_at_ms: Some(base_ms + 21_900),
-                started_at: None,
-                completed_at: None,
-            },
-        ],
+        ..ApiStepsInput::default()
     };
+    let mut api = api;
+    api.steps = vec![
+        ApiStepRecord {
+            number: 1,
+            name: "Set up job".to_string(),
+            status: Some("completed".to_string()),
+            conclusion: Some("success".to_string()),
+            started_at_ms: Some(base_ms),
+            completed_at_ms: Some(base_ms + 900),
+            started_at: None,
+            completed_at: None,
+        },
+        ApiStepRecord {
+            number: 2,
+            name: "Pre warmstash/xray@v1".to_string(),
+            status: Some("completed".to_string()),
+            conclusion: Some("success".to_string()),
+            started_at_ms: Some(base_ms + 900),
+            completed_at_ms: Some(base_ms + 1_000),
+            started_at: None,
+            completed_at: None,
+        },
+        ApiStepRecord {
+            number: 3,
+            name: "Checkout repo".to_string(),
+            status: Some("completed".to_string()),
+            conclusion: Some("success".to_string()),
+            started_at_ms: Some(base_ms + 1_200),
+            completed_at_ms: Some(base_ms + 10_800),
+            started_at: None,
+            completed_at: None,
+        },
+        ApiStepRecord {
+            number: 4,
+            name: "Run tests".to_string(),
+            status: Some("completed".to_string()),
+            conclusion: Some("success".to_string()),
+            started_at_ms: Some(base_ms + 12_100),
+            completed_at_ms: Some(base_ms + 21_900),
+            started_at: None,
+            completed_at: None,
+        },
+    ];
     let samples: Vec<Sample1Hz> = (1..=22)
         .map(|i| make_sample(i * 1000, 1.0, 2000, 14_000))
         .collect();
@@ -790,11 +856,14 @@ fn golden_markdown_snapshot_and_xss_escaping() {
         schema_version: SCHEMA_VERSION.to_string(),
         xray_version: "0.1.0".to_string(),
         telemetry_level: TelemetryLevel::Standard,
+        telemetry_groups: Vec::new(),
         pre_started_at_utc: "2026-12-19T12:00:00.000Z".to_string(),
         pre_started_at_ms: base_ms,
         runner_worker_pid: Some(10),
         excluded_pids: Vec::new(),
         hardware: base_hw(4, 16_000),
+        cgroup: None,
+        local_placement: None,
         storage: base_storage(),
     };
     let sampler_output = SamplerRunOutput {
@@ -816,12 +885,18 @@ fn golden_markdown_snapshot_and_xss_escaping() {
             read_mib: 10.0,
             write_mib: 2.0,
             truncated: false,
+            threads: None,
         }],
         mount_avail: vec![MountAvailEnd {
             path: "/".to_string(),
             min_avail_mib: 49_800,
             end_avail_mib: 50_000,
+            min_avail_inodes: None,
+            end_avail_inodes: None,
         }],
+        cgroup_end: None,
+        network_health: None,
+        total_oom_kills: 0,
         collector_meta: CollectorMeta {
             sample_interval_ms: 1000,
             proc_poll_interval_ms: 250,
@@ -836,43 +911,42 @@ fn golden_markdown_snapshot_and_xss_escaping() {
             warnings: Vec::new(),
         },
     };
-    let api_steps = ApiStepsInput {
+    let mut api_steps = ApiStepsInput {
         job_name: Some("CI".to_string()),
-        runner_labels: Vec::new(),
-        runner_group: None,
-        steps: vec![
-            ApiStepRecord {
-                number: 1,
-                name: "Install Linux dependencies".to_string(),
-                status: Some("completed".to_string()),
-                conclusion: Some("success".to_string()),
-                started_at_ms: Some(base_ms),
-                completed_at_ms: Some(base_ms + 30_000),
-                started_at: None,
-                completed_at: None,
-            },
-            ApiStepRecord {
-                number: 2,
-                name: "Restore cache".to_string(),
-                status: Some("completed".to_string()),
-                conclusion: Some("success".to_string()),
-                started_at_ms: Some(base_ms + 30_000),
-                completed_at_ms: Some(base_ms + 35_000),
-                started_at: None,
-                completed_at: None,
-            },
-            ApiStepRecord {
-                number: 3,
-                name: "Typecheck".to_string(),
-                status: Some("completed".to_string()),
-                conclusion: Some("success".to_string()),
-                started_at_ms: Some(base_ms + 35_000),
-                completed_at_ms: Some(base_ms + 100_000),
-                started_at: None,
-                completed_at: None,
-            },
-        ],
+        ..ApiStepsInput::default()
     };
+    api_steps.steps = vec![
+        ApiStepRecord {
+            number: 1,
+            name: "Install Linux dependencies".to_string(),
+            status: Some("completed".to_string()),
+            conclusion: Some("success".to_string()),
+            started_at_ms: Some(base_ms),
+            completed_at_ms: Some(base_ms + 30_000),
+            started_at: None,
+            completed_at: None,
+        },
+        ApiStepRecord {
+            number: 2,
+            name: "Restore cache".to_string(),
+            status: Some("completed".to_string()),
+            conclusion: Some("success".to_string()),
+            started_at_ms: Some(base_ms + 30_000),
+            completed_at_ms: Some(base_ms + 35_000),
+            started_at: None,
+            completed_at: None,
+        },
+        ApiStepRecord {
+            number: 3,
+            name: "Typecheck".to_string(),
+            status: Some("completed".to_string()),
+            conclusion: Some("success".to_string()),
+            started_at_ms: Some(base_ms + 35_000),
+            completed_at_ms: Some(base_ms + 100_000),
+            started_at: None,
+            completed_at: None,
+        },
+    ];
     let samples: Vec<Sample1Hz> = (1..=100)
         .map(|i| make_sample(i * 1000, if i <= 30 { 0.8 } else { 1.1 }, 3200, 12_800))
         .collect();
@@ -891,6 +965,8 @@ fn golden_markdown_snapshot_and_xss_escaping() {
             ..RunContextInput::default()
         },
         post_ended_at_utc: Some("2026-12-19T12:01:40.000Z".to_string()),
+        placement_hints: None,
+        tool_traces: None,
     });
 
     let md = render_markdown_summary(&report, None);
@@ -924,53 +1000,52 @@ fn golden_markdown_snapshot_and_xss_escaping() {
 #[test]
 fn custom_xray_names_markers_storage_deltas_and_tool_rollups() {
     let base_ms = 1_797_681_600_000u64;
-    let api = ApiStepsInput {
+    let mut api = ApiStepsInput {
         job_name: Some("E2E".to_string()),
-        runner_labels: Vec::new(),
-        runner_group: None,
-        steps: vec![
-            ApiStepRecord {
-                number: 1,
-                name: "Pre WarmStash X-Ray".to_string(),
-                status: Some("completed".to_string()),
-                conclusion: Some("success".to_string()),
-                started_at_ms: Some(base_ms),
-                completed_at_ms: Some(base_ms + 1_000),
-                started_at: None,
-                completed_at: None,
-            },
-            ApiStepRecord {
-                number: 2,
-                name: "WarmStash X-Ray".to_string(),
-                status: Some("completed".to_string()),
-                conclusion: Some("success".to_string()),
-                started_at_ms: Some(base_ms + 1_000),
-                completed_at_ms: Some(base_ms + 1_500),
-                started_at: None,
-                completed_at: None,
-            },
-            ApiStepRecord {
-                number: 3,
-                name: "Monolith job".to_string(),
-                status: Some("completed".to_string()),
-                conclusion: Some("success".to_string()),
-                started_at_ms: Some(base_ms + 2_000),
-                completed_at_ms: Some(base_ms + 12_000),
-                started_at: None,
-                completed_at: None,
-            },
-            ApiStepRecord {
-                number: 4,
-                name: "Post WarmStash X-Ray".to_string(),
-                status: Some("completed".to_string()),
-                conclusion: Some("success".to_string()),
-                started_at_ms: Some(base_ms + 12_000),
-                completed_at_ms: Some(base_ms + 13_000),
-                started_at: None,
-                completed_at: None,
-            },
-        ],
+        ..ApiStepsInput::default()
     };
+    api.steps = vec![
+        ApiStepRecord {
+            number: 1,
+            name: "Pre WarmStash X-Ray".to_string(),
+            status: Some("completed".to_string()),
+            conclusion: Some("success".to_string()),
+            started_at_ms: Some(base_ms),
+            completed_at_ms: Some(base_ms + 1_000),
+            started_at: None,
+            completed_at: None,
+        },
+        ApiStepRecord {
+            number: 2,
+            name: "WarmStash X-Ray".to_string(),
+            status: Some("completed".to_string()),
+            conclusion: Some("success".to_string()),
+            started_at_ms: Some(base_ms + 1_000),
+            completed_at_ms: Some(base_ms + 1_500),
+            started_at: None,
+            completed_at: None,
+        },
+        ApiStepRecord {
+            number: 3,
+            name: "Monolith job".to_string(),
+            status: Some("completed".to_string()),
+            conclusion: Some("success".to_string()),
+            started_at_ms: Some(base_ms + 2_000),
+            completed_at_ms: Some(base_ms + 12_000),
+            started_at: None,
+            completed_at: None,
+        },
+        ApiStepRecord {
+            number: 4,
+            name: "Post WarmStash X-Ray".to_string(),
+            status: Some("completed".to_string()),
+            conclusion: Some("success".to_string()),
+            started_at_ms: Some(base_ms + 12_000),
+            completed_at_ms: Some(base_ms + 13_000),
+            started_at: None,
+            completed_at: None,
+        },
+    ];
     let markers = parse_markers_text(&format!(
         "{{\"ts_ms\":{},\"name\":\"alloc-build\"}}\n{}\tcleanup\n",
         base_ms + 4_000,
@@ -1037,6 +1112,7 @@ fn custom_xray_names_markers_storage_deltas_and_tool_rollups() {
             read_mib: 12.0,
             write_mib: 20.0,
             truncated: false,
+            threads: None,
         },
         ProcessSpan {
             step_index: Some(0),
@@ -1052,6 +1128,7 @@ fn custom_xray_names_markers_storage_deltas_and_tool_rollups() {
             read_mib: 8.0,
             write_mib: 15.0,
             truncated: false,
+            threads: None,
         },
     ];
     let rollups = reconcile_spans_and_build_tool_rollups(&mut spans, &steps);
@@ -1150,6 +1227,13 @@ fn rules_009_through_013_trigger_and_guard_properly() {
         end_avail_mib: 89_500,
         rotational: None,
         scheduler: None,
+        mount_options: Vec::new(),
+        block_model: None,
+        queue_nr_requests: None,
+        inodes_total: None,
+        start_avail_inodes: None,
+        min_avail_inodes: None,
+        end_avail_inodes: None,
     });
     let mut w_sample = make_sample(1000, 2.0, 3000, 13_000);
     w_sample.disk_write_kib_s = 3 * 1024 * 1024; // 3 GiB in 1s
@@ -1195,6 +1279,8 @@ fn shmem_per_device_io_and_annotations_round_trip_and_render_safely() {
         read_ops: 100,
         write_ops: 200,
         io_ms: 150,
+        read_ms: 0,
+        write_ms: 0,
     }];
     s1.net_ifaces = vec![NetIfaceSample {
         iface: "eth0".to_string(),
@@ -1212,6 +1298,8 @@ fn shmem_per_device_io_and_annotations_round_trip_and_render_safely() {
         read_ops: 20,
         write_ops: 40,
         io_ms: 80,
+        read_ms: 0,
+        write_ms: 0,
     }];
     s2.net_ifaces = vec![NetIfaceSample {
         iface: "eth0".to_string(),
@@ -1238,11 +1326,14 @@ fn shmem_per_device_io_and_annotations_round_trip_and_render_safely() {
         schema_version: SCHEMA_VERSION.to_string(),
         xray_version: "0.3.0".to_string(),
         telemetry_level: TelemetryLevel::Standard,
+        telemetry_groups: Vec::new(),
         pre_started_at_utc: "2026-12-19T12:00:00.000Z".to_string(),
         pre_started_at_ms: base_ms,
         runner_worker_pid: None,
         excluded_pids: Vec::new(),
         hardware: base_hw(4, 16_000),
+        cgroup: None,
+        local_placement: None,
         storage: StorageTopology {
             mounts: vec![MountInfo {
                 path: "/".to_string(),
@@ -1258,6 +1349,13 @@ fn shmem_per_device_io_and_annotations_round_trip_and_render_safely() {
                 end_avail_mib: 50_100,
                 rotational: Some(false),
                 scheduler: Some("mq-deadline".to_string()),
+                mount_options: Vec::new(),
+                block_model: None,
+                queue_nr_requests: None,
+                inodes_total: None,
+                start_avail_inodes: None,
+                min_avail_inodes: None,
+                end_avail_inodes: None,
             }],
             workspace_mount_path: Some("/".to_string()),
             workspace_dev_id: Some(2049),
@@ -1277,6 +1375,7 @@ fn shmem_per_device_io_and_annotations_round_trip_and_render_safely() {
             start_time_ticks: 1,
             label: "Build".to_string(),
             action_slug: None,
+            action_ref: None,
             kind: StepWindowKind::ShellRun,
             start_ms: 0,
             end_ms: Some(3_000),
@@ -1284,6 +1383,9 @@ fn shmem_per_device_io_and_annotations_round_trip_and_render_safely() {
         }],
         process_spans: Vec::new(),
         mount_avail: Vec::new(),
+        cgroup_end: None,
+        network_health: None,
+        total_oom_kills: 0,
         collector_meta: CollectorMeta {
             sample_interval_ms: 1000,
             proc_poll_interval_ms: 250,
@@ -1308,6 +1410,8 @@ fn shmem_per_device_io_and_annotations_round_trip_and_render_safely() {
         annotations,
         context: RunContextInput::default(),
         post_ended_at_utc: Some("2026-12-19T12:00:03.000Z".to_string()),
+        placement_hints: None,
+        tool_traces: None,
     });
 
     assert_eq!(report.steps[0].peak_mem_shmem_mib, 1_024);
@@ -1545,4 +1649,137 @@ fn markdown_truncation_respects_utf8_boundaries_and_redacts_markers() {
     assert_eq!(markers.len(), 1);
     assert!(!markers[0].name.contains("ghp_"));
     assert!(markers[0].name.contains("[REDACTED]"));
+}
+
+#[test]
+fn placement_precedence_and_rules_014_through_018_and_diff_region() {
+    use xray_protocol::{
+        CgroupLimits, CollectorGroup, LinkerSummary, MachinePlacement, NetworkHealthSummary,
+        PlacementHintsInput,
+    };
+    use xray_report::{resolve_machine_placement, PlacementResolveInput};
+
+    let hw = base_hw(4, 16_000);
+    let mut env_hints = BTreeMap::new();
+    env_hints.insert("RUNS_ON_AWS_REGION".to_string(), "eu-west-1".to_string());
+    env_hints.insert(
+        "RUNS_ON_INSTANCE_TYPE".to_string(),
+        "c7i.xlarge".to_string(),
+    );
+
+    let local = MachinePlacement {
+        cloud_provider: Some("aws".to_string()),
+        region: Some("us-west-2".to_string()),
+        availability_zone: Some("us-west-2a".to_string()),
+        region_source: Some("cloud_init".to_string()),
+        confidence: Some("high".to_string()),
+        evidence: vec!["cloud_init:aws".to_string()],
+        ..MachinePlacement::default()
+    };
+    let hints = PlacementHintsInput {
+        imds: Some(MachinePlacement {
+            cloud_provider: Some("aws".to_string()),
+            region: Some("us-east-2".to_string()),
+            availability_zone: Some("us-east-2b".to_string()),
+            availability_zone_id: Some("use2-az2".to_string()),
+            instance_type: Some("c7a.2xlarge".to_string()),
+            capacity_type: Some("spot".to_string()),
+            evidence: vec!["imds:aws-v2".to_string()],
+            ..MachinePlacement::default()
+        }),
+        cdn_cf_colo: Some("iad".to_string()),
+        cdn_asn: Some(16509),
+        cdn_country: Some("us".to_string()),
+        passive_rtts: Vec::new(),
+    };
+    let mut anns = BTreeMap::new();
+    // IMDS beats cloud-init and env.
+    let resolved = resolve_machine_placement(&PlacementResolveInput {
+        annotations: &anns,
+        placement_hints: Some(&hints),
+        local_placement: Some(&local),
+        provider_region_hints: &env_hints,
+        runner_labels: &[],
+        runner_provider: Some("runs-on"),
+        hardware: &hw,
+    })
+    .unwrap();
+    assert_eq!(resolved.region.as_deref(), Some("us-east-2"));
+    assert_eq!(resolved.availability_zone.as_deref(), Some("us-east-2b"));
+    assert_eq!(resolved.capacity_type.as_deref(), Some("spot"));
+    assert_eq!(resolved.cf_colo.as_deref(), Some("IAD"));
+    assert_eq!(resolved.asn, Some(16509));
+    assert_eq!(resolved.region_source.as_deref(), Some("imds"));
+
+    // Explicit annotation beats IMDS.
+    anns.insert("region".to_string(), "ap-southeast-1".to_string());
+    let ann_resolved = resolve_machine_placement(&PlacementResolveInput {
+        annotations: &anns,
+        placement_hints: Some(&hints),
+        local_placement: Some(&local),
+        provider_region_hints: &env_hints,
+        runner_labels: &[],
+        runner_provider: Some("runs-on"),
+        hardware: &hw,
+    })
+    .unwrap();
+    assert_eq!(ann_resolved.region.as_deref(), Some("ap-southeast-1"));
+    assert_eq!(ann_resolved.region_source.as_deref(), Some("annotation"));
+
+    // Rules XRAY-014..018.
+    let mut rep = empty_report(4, 16_000);
+    rep.telemetry_groups = vec![
+        CollectorGroup::System,
+        CollectorGroup::Github,
+        CollectorGroup::Processes,
+        CollectorGroup::Network,
+    ];
+    rep.run_context.job_duration_ms = 100_000;
+    rep.run_context.queue_wait_ms = Some(90_000);
+    rep.cgroup = Some(CgroupLimits {
+        version: 2,
+        in_container: true,
+        cpu_quota_cores: Some(2.0),
+        mem_limit_mib: Some(4096),
+        cpu_throttled_ms: Some(15_000),
+        mem_oom_kill_events: Some(1),
+        ..CgroupLimits::default()
+    });
+    rep.network_health = Some(NetworkHealthSummary {
+        tcp_retrans_segs: 30,
+        tcp_out_segs: 1000,
+        tcp_retrans_pct: 3.0,
+        ..NetworkHealthSummary::default()
+    });
+    rep.linker_summary = Some(LinkerSummary {
+        detected_linkers: vec!["ld".to_string()],
+        dominant_linker: Some("ld".to_string()),
+        link_invocations: 2,
+        link_duration_ms: 20_000,
+        link_peak_rss_mib: 3000,
+        ..LinkerSummary::default()
+    });
+    rep.storage.mounts[0].inodes_total = Some(1_000_000);
+    rep.storage.mounts[0].min_avail_inodes = Some(5_000);
+    let ids: Vec<String> = evaluate_findings(&rep).into_iter().map(|f| f.id).collect();
+    for expected in ["XRAY-014", "XRAY-015", "XRAY-016", "XRAY-017", "XRAY-018"] {
+        assert!(
+            ids.iter().any(|id| id == expected),
+            "missing {expected} in {ids:?}"
+        );
+    }
+
+    // Region mismatch in diff.
+    let mut head = rep.clone();
+    rep.placement = Some(MachinePlacement {
+        region: Some("eastus".to_string()),
+        ..MachinePlacement::default()
+    });
+    head.placement = Some(MachinePlacement {
+        region: Some("westus2".to_string()),
+        ..MachinePlacement::default()
+    });
+    let diff = diff_reports(&rep, &head);
+    assert!(diff.region_mismatch);
+    assert!(render_diff_markdown(&diff).contains("Runner region mismatch"));
 }

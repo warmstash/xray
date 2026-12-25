@@ -8,9 +8,11 @@ use std::path::Path;
 use xray_protocol::{PidIdentity, ProcessSpan, StepWindow, StepWindowKind, TelemetryLevel};
 
 use crate::hardware::{sys_clk_tck, sys_page_size};
-use crate::proc_parsers::{parse_proc_pid_io, parse_proc_pid_stat, round2, PidStat};
+use crate::proc_parsers::{
+    parse_proc_pid_io, parse_proc_pid_stat, parse_proc_pid_threads, round2, PidStat,
+};
 use crate::redactor::{
-    extract_action_slug, is_shell_run_wrapper, is_xray_action_cmdline, redact_cmdline_bytes,
+    extract_action_slug_and_ref, is_shell_run_wrapper, is_xray_action_cmdline, redact_cmdline_bytes,
 };
 
 /// Maximum number of spans retained in `SamplerRunOutput`.
@@ -41,6 +43,7 @@ struct ActiveSpan {
     peak_rss_mib: u64,
     read_mib: f64,
     write_mib: f64,
+    peak_threads: Option<u32>,
 }
 
 #[derive(Debug)]
@@ -49,6 +52,7 @@ struct ActiveWindow {
     identity: PidIdentity,
     label: String,
     action_slug: Option<String>,
+    action_ref: Option<String>,
     kind: StepWindowKind,
     start_ms: u64,
     end_ms: Option<u64>,
@@ -326,7 +330,8 @@ impl ProcessTreeTracker {
                 self.ignored_subtrees.insert(id);
                 return None;
             }
-            let (label, action_slug, kind) = classify_step_window(&child.comm, &cmdline);
+            let (label, action_slug, action_ref, kind) =
+                classify_step_window(&child.comm, &cmdline);
             let index = self.next_window_index;
             self.next_window_index += 1;
             self.windows.insert(
@@ -336,6 +341,7 @@ impl ProcessTreeTracker {
                     identity: id,
                     label,
                     action_slug,
+                    action_ref,
                     kind,
                     start_ms: now_ms,
                     end_ms: None,
@@ -399,12 +405,16 @@ impl ProcessTreeTracker {
                 let (read_mib, write_mib) = read_proc_io_mib(st.pid);
                 existing.read_mib = existing.read_mib.max(read_mib);
                 existing.write_mib = existing.write_mib.max(write_mib);
+                if let Some(t) = read_proc_threads(st.pid) {
+                    existing.peak_threads = Some(existing.peak_threads.map_or(t, |cur| cur.max(t)));
+                }
             }
         } else {
             let cmdline = read_proc_cmdline(st.pid).unwrap_or_default();
             let argv_redacted =
                 redact_cmdline_bytes(&cmdline).unwrap_or_else(|| sanitize_comm(&st.comm));
             let (read_mib, write_mib) = read_proc_io_mib(st.pid);
+            let peak_threads = read_proc_threads(st.pid);
             self.total_spans_seen = self.total_spans_seen.saturating_add(1);
 
             if let Some(win_key) = ctx.window_id {
@@ -431,6 +441,7 @@ impl ProcessTreeTracker {
                     peak_rss_mib: rss_mib,
                     read_mib,
                     write_mib,
+                    peak_threads,
                 },
             );
         }
@@ -450,6 +461,7 @@ impl ProcessTreeTracker {
                 start_time_ticks: w.identity.start_time_ticks,
                 label: w.label,
                 action_slug: w.action_slug,
+                action_ref: w.action_ref,
                 kind: w.kind,
                 start_ms: w.start_ms,
                 end_ms: Some(w.end_ms.unwrap_or(now_ms)),
@@ -558,6 +570,7 @@ fn finalize_span(span: ActiveSpan, exit_ms: u64) -> ProcessSpan {
         read_mib: round2(span.read_mib),
         write_mib: round2(span.write_mib),
         truncated: false,
+        threads: span.peak_threads,
     }
 }
 
@@ -583,29 +596,44 @@ fn cap_spans(mut spans: Vec<ProcessSpan>, max_len: usize) -> (Vec<ProcessSpan>, 
     (spans, capped)
 }
 
-fn classify_step_window(comm: &str, cmdline: &[u8]) -> (String, Option<String>, StepWindowKind) {
+fn classify_step_window(
+    comm: &str,
+    cmdline: &[u8],
+) -> (String, Option<String>, Option<String>, StepWindowKind) {
     let low = comm.to_ascii_lowercase();
     if low == "node" || low.starts_with("node") {
-        if let Some(slug) = extract_action_slug(cmdline) {
-            return (slug.clone(), Some(slug), StepWindowKind::JsAction);
+        if let Some((slug, action_ref)) = extract_action_slug_and_ref(cmdline) {
+            return (
+                slug.clone(),
+                Some(slug),
+                action_ref,
+                StepWindowKind::JsAction,
+            );
         }
         return (
             "local-action".to_string(),
+            None,
             None,
             StepWindowKind::LocalAction,
         );
     }
     if is_shell_run_wrapper(comm, cmdline) {
-        return ("run: shell".to_string(), None, StepWindowKind::ShellRun);
+        return (
+            "run: shell".to_string(),
+            None,
+            None,
+            StepWindowKind::ShellRun,
+        );
     }
     if low == "docker" {
         return (
             "docker-action".to_string(),
             None,
+            None,
             StepWindowKind::DockerAction,
         );
     }
-    (sanitize_comm(comm), None, StepWindowKind::Other)
+    (sanitize_comm(comm), None, None, StepWindowKind::Other)
 }
 
 fn sanitize_comm(comm: &str) -> String {
@@ -660,6 +688,11 @@ fn read_proc_io_mib(pid: u32) -> (f64, f64) {
         io.read_bytes as f64 / (1024.0 * 1024.0),
         io.write_bytes as f64 / (1024.0 * 1024.0),
     )
+}
+
+fn read_proc_threads(pid: u32) -> Option<u32> {
+    let text = fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+    parse_proc_pid_threads(&text)
 }
 
 #[cfg(test)]
@@ -732,6 +765,7 @@ mod tests {
                 read_mib: 0.0,
                 write_mib: 0.0,
                 truncated: false,
+                threads: None,
             });
         }
         spans.push(ProcessSpan {
@@ -748,6 +782,7 @@ mod tests {
             read_mib: 1.0,
             write_mib: 2.0,
             truncated: false,
+            threads: Some(4),
         });
 
         let (kept, capped) = cap_spans(spans, MAX_RETAINED_SPANS);
@@ -758,19 +793,20 @@ mod tests {
 
     #[test]
     fn step_window_classification_matches_spec() {
-        let (label, slug, kind) = classify_step_window(
+        let (label, slug, action_ref, kind) = classify_step_window(
             "node20",
             b"node\0/work/_actions/dtolnay/rust-toolchain/master/index.js\0",
         );
         assert_eq!(label, "dtolnay/rust-toolchain");
         assert_eq!(slug.as_deref(), Some("dtolnay/rust-toolchain"));
+        assert_eq!(action_ref.as_deref(), Some("master"));
         assert_eq!(kind, StepWindowKind::JsAction);
 
-        let (label, _, kind) = classify_step_window("bash", b"bash\0/work/_temp/run.sh\0");
+        let (label, _, _, kind) = classify_step_window("bash", b"bash\0/work/_temp/run.sh\0");
         assert_eq!(label, "run: shell");
         assert_eq!(kind, StepWindowKind::ShellRun);
 
-        let (label, _, kind) = classify_step_window("docker", b"docker\0run\0secret\0");
+        let (label, _, _, kind) = classify_step_window("docker", b"docker\0run\0secret\0");
         assert_eq!(label, "docker-action");
         assert_eq!(kind, StepWindowKind::DockerAction);
     }

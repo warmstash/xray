@@ -2,7 +2,7 @@ import * as crypto from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import * as zlib from "node:zlib";
-import { assertHttpsUrl } from "./binary";
+import { assertHttpsUrl } from "./config";
 import * as core from "./core";
 
 export interface ZipEntryInput {

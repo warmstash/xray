@@ -1,4 +1,4 @@
-import { assertHttpsUrl } from "./binary";
+import { assertHttpsUrl } from "./config";
 import * as core from "./core";
 
 export interface ApiStepRecord {
@@ -12,9 +12,26 @@ export interface ApiStepRecord {
 
 export interface ApiStepsInput {
   job_name?: string;
+  job_id?: number;
+  job_html_url?: string;
+  runner_id?: number;
+  runner_group_id?: number;
+  created_at?: string;
+  started_at?: string;
+  head_sha?: string;
+  head_branch?: string;
+  workflow_job_count?: number;
+  workflow_failed_jobs?: number;
+  workflow_earliest_start_ms?: number;
+  workflow_latest_end_ms?: number;
   runner_labels?: string[];
   runner_group?: string;
   steps: ApiStepRecord[];
+}
+
+export interface FetchJobStepsResult {
+  data: ApiStepsInput;
+  rttMs: number;
 }
 
 export interface FetchJobStepsOptions {
@@ -30,12 +47,21 @@ export interface FetchJobStepsOptions {
 }
 
 interface RawJob {
+  id?: number;
+  html_url?: string | null;
   name?: string;
+  runner_id?: number | null;
   runner_name?: string | null;
+  runner_group_id?: number | null;
   runner_group_name?: string | null;
   labels?: string[] | null;
   status?: string;
+  conclusion?: string | null;
+  created_at?: string | null;
   started_at?: string | null;
+  completed_at?: string | null;
+  head_sha?: string | null;
+  head_branch?: string | null;
   steps?: Array<{
     number?: number;
     name?: string;
@@ -47,12 +73,13 @@ interface RawJob {
 }
 
 /**
- * Performs at most one read-only GitHub Jobs API call to retrieve exact YAML step names.
+ * Performs at most one read-only GitHub Jobs API call to retrieve exact YAML step names
+ * plus job/runner/queue/sibling workflow metadata and passive HTTP RTT.
  * Strictly fail-open: returns `null` on any error, non-2xx response, timeout, or bad payload.
  */
-export async function fetchJobSteps(
+export async function fetchJobStepsWithMeta(
   opts: FetchJobStepsOptions,
-): Promise<ApiStepsInput | null> {
+): Promise<FetchJobStepsResult | null> {
   if (!opts.token || !opts.repository || !opts.runId) {
     return null;
   }
@@ -84,6 +111,7 @@ export async function fetchJobSteps(
   const doFetch = opts.fetchImpl ?? fetch;
   const timeoutMs = opts.timeoutMs ?? 3000;
 
+  const startedAt = Date.now();
   try {
     const resp = await doFetch(url, {
       method: "GET",
@@ -95,6 +123,7 @@ export async function fetchJobSteps(
       },
       signal: AbortSignal.timeout(timeoutMs),
     });
+    const rttMs = Math.max(0, Date.now() - startedAt);
     if (!resp.ok) {
       core.info(`xray: skipping step-name overlay (Jobs API HTTP ${resp.status})`);
       return null;
@@ -127,17 +156,53 @@ export async function fetchJobSteps(
       typeof matched.runner_group_name === "string" && matched.runner_group_name.trim().length > 0
         ? matched.runner_group_name
         : undefined;
-    return {
+    let workflowFailedJobs = 0;
+    let earliestStartMs = Number.POSITIVE_INFINITY;
+    let latestEndMs = 0;
+    for (const j of jobs) {
+      if (j.conclusion === "failure") {
+        workflowFailedJobs += 1;
+      }
+      const sMs = j.started_at ? Date.parse(j.started_at) : Number.NaN;
+      if (Number.isFinite(sMs) && sMs < earliestStartMs) {
+        earliestStartMs = sMs;
+      }
+      const cMs = j.completed_at ? Date.parse(j.completed_at) : Number.NaN;
+      if (Number.isFinite(cMs) && cMs > latestEndMs) {
+        latestEndMs = cMs;
+      }
+    }
+    const data: ApiStepsInput = {
       job_name: matched.name,
+      workflow_job_count: jobs.length,
+      workflow_failed_jobs: workflowFailedJobs,
       runner_labels: runnerLabels,
       runner_group: runnerGroup,
       steps,
     };
+    if (typeof matched.id === "number") data.job_id = matched.id;
+    if (matched.html_url) data.job_html_url = matched.html_url;
+    if (typeof matched.runner_id === "number") data.runner_id = matched.runner_id;
+    if (typeof matched.runner_group_id === "number") data.runner_group_id = matched.runner_group_id;
+    if (matched.created_at) data.created_at = matched.created_at;
+    if (matched.started_at) data.started_at = matched.started_at;
+    if (matched.head_sha) data.head_sha = matched.head_sha;
+    if (matched.head_branch) data.head_branch = matched.head_branch;
+    if (Number.isFinite(earliestStartMs)) data.workflow_earliest_start_ms = earliestStartMs;
+    if (latestEndMs > 0) data.workflow_latest_end_ms = latestEndMs;
+    return { data, rttMs };
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
     core.info(`xray: skipping step-name overlay (${msg})`);
     return null;
   }
+}
+
+export async function fetchJobSteps(
+  opts: FetchJobStepsOptions,
+): Promise<ApiStepsInput | null> {
+  const res = await fetchJobStepsWithMeta(opts);
+  return res?.data ?? null;
 }
 
 function matchJob(

@@ -1,7 +1,7 @@
 import { execFileSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as zlib from "node:zlib";
-import { assertHttpsUrl } from "./binary";
+import { assertHttpsUrl } from "./config";
 import * as core from "./core";
 
 export interface UploadReportOptions {

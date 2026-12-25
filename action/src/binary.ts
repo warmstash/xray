@@ -6,7 +6,11 @@ import * as https from "node:https";
 import * as os from "node:os";
 import * as path from "node:path";
 import * as zlib from "node:zlib";
+import { assertHttpsUrl } from "./config";
 import * as core from "./core";
+import { type CdnPlacementHeaders, parseCdnPlacementHeaders } from "./placement";
+
+export { assertHttpsUrl };
 
 export const DEFAULT_BINARY_CDN_BASE_URL = "https://releases.warmstash.com";
 export const FALLBACK_BINARY_CDN_BASE_URL = "https://api.warmstash.com/v1/binaries";
@@ -38,35 +42,9 @@ export interface LocateXrayOptions {
   authOrigin?: string;
 }
 
-function isLoopbackHost(hostname: string): boolean {
-  const h = hostname.trim().toLowerCase().replace(/^\[|\]$/g, "");
-  return h === "localhost" || h === "127.0.0.1" || h === "::1";
-}
-
-export function assertHttpsUrl(
-  rawUrl: string,
-  label: string,
-  env: NodeJS.ProcessEnv = process.env,
-): URL {
-  let parsed: URL;
-  try {
-    parsed = new URL(rawUrl);
-  } catch {
-    throw new Error(`Invalid ${label} "${rawUrl}": must be a valid URL`);
-  }
-  const allowInsecure = env["WARMSTASH_ALLOW_INSECURE_HTTP"] === "1";
-  if (parsed.protocol === "https:") {
-    return parsed;
-  }
-  if (
-    parsed.protocol === "http:" &&
-    (isLoopbackHost(parsed.hostname) || allowInsecure)
-  ) {
-    return parsed;
-  }
-  throw new Error(
-    `Insecure ${label} "${rawUrl}" rejected: https:// is required`,
-  );
+export interface LocateXrayResult extends CdnPlacementHeaders {
+  binPath: string;
+  downloadRttMs?: number;
 }
 
 const posixUid = (): number | undefined =>
@@ -319,12 +297,13 @@ async function fetchTextBounded(
   }
 }
 
-interface StreamResult {
+interface StreamResult extends CdnPlacementHeaders {
   compressedSha256: string;
   decompressedSha256: string;
   decompressedBytes: number;
   headerSha256: string | null;
   sourceUrl: string;
+  downloadRttMs?: number;
 }
 
 function waitForDrain(
@@ -365,9 +344,11 @@ async function streamPlainToFile(
   destPath: string,
 ): Promise<StreamResult> {
   const headerSha256 = parseHeaderSha256(resp);
+  const cdnHeaders = parseCdnPlacementHeaders(resp.headers);
   const hash = crypto.createHash("sha256");
   const out = fs.createWriteStream(destPath, { mode: 0o755 });
   let total = 0;
+  const startedAt = Date.now();
   const timer = setTimeout(() => {
     const err = new Error(`Download timed out for ${sourceUrl}`);
     resp.destroy(err);
@@ -409,6 +390,8 @@ async function streamPlainToFile(
     decompressedBytes: total,
     headerSha256,
     sourceUrl,
+    ...cdnHeaders,
+    downloadRttMs: Math.max(0, Date.now() - startedAt),
   };
 }
 
@@ -419,6 +402,8 @@ async function streamNativeZstToFile(
   createZstdDecompress: () => NodeJS.ReadWriteStream,
 ): Promise<StreamResult> {
   const headerSha256 = parseHeaderSha256(resp);
+  const cdnHeaders = parseCdnPlacementHeaders(resp.headers);
+  const startedAt = Date.now();
   const compressedHash = crypto.createHash("sha256");
   const decompressedHash = crypto.createHash("sha256");
   let total = 0;
@@ -500,6 +485,8 @@ async function streamNativeZstToFile(
     decompressedBytes: total,
     headerSha256,
     sourceUrl,
+    ...cdnHeaders,
+    downloadRttMs: Math.max(0, Date.now() - startedAt),
   };
 }
 
@@ -513,6 +500,8 @@ async function streamZstToFile(
     return streamNativeZstToFile(resp, sourceUrl, destPath, nativeFactory);
   }
   const headerSha256 = parseHeaderSha256(resp);
+  const cdnHeaders = parseCdnPlacementHeaders(resp.headers);
+  const startedAt = Date.now();
   const compressedHash = crypto.createHash("sha256");
   const decompressedHash = crypto.createHash("sha256");
   let total = 0;
@@ -603,6 +592,8 @@ async function streamZstToFile(
     decompressedBytes: total,
     headerSha256,
     sourceUrl,
+    ...cdnHeaders,
+    downloadRttMs: Math.max(0, Date.now() - startedAt),
   };
 }
 
@@ -617,7 +608,7 @@ async function downloadAndVerify(
   src: BinarySource,
   authToken: string | undefined,
   cachedBinPath: string,
-): Promise<string> {
+): Promise<LocateXrayResult> {
   const dir = path.dirname(cachedBinPath);
   fs.mkdirSync(dir, { recursive: true });
   const tmpPath = `${cachedBinPath}.tmp.${process.pid}.${crypto.randomBytes(4).toString("hex")}`;
@@ -726,16 +717,22 @@ async function downloadAndVerify(
       flag: "wx",
       mode: 0o600,
     });
-    return cachedBinPath;
+    return {
+      binPath: cachedBinPath,
+      cdnCfColo: streamed.cdnCfColo,
+      cdnAsn: streamed.cdnAsn,
+      cdnCountry: streamed.cdnCountry,
+      downloadRttMs: streamed.downloadRttMs,
+    };
   } catch (err) {
     fs.rmSync(tmpPath, { force: true });
     throw err;
   }
 }
 
-export async function locateOrInstallXray(
+export async function locateOrInstallXrayWithMeta(
   opts: LocateXrayOptions = {},
-): Promise<string> {
+): Promise<LocateXrayResult> {
   const target = detectLinuxTarget(opts.platform, opts.arch);
   if (!target) {
     throw new Error("xray binary is Linux-only (x64/arm64)");
@@ -746,7 +743,7 @@ export async function locateOrInstallXray(
   if (opts.explicitPath) {
     const resolved = path.resolve(opts.explicitPath);
     if (isTrustedExecutableFile(resolved)) {
-      return resolved;
+      return { binPath: resolved };
     }
     throw new Error(
       `Configured xray-path "${opts.explicitPath}" not found or untrusted`,
@@ -766,7 +763,7 @@ export async function locateOrInstallXray(
     ];
     for (const c of candidates) {
       if (isTrustedExecutableFile(c)) {
-        return c;
+        return { binPath: c };
       }
     }
   }
@@ -788,7 +785,7 @@ export async function locateOrInstallXray(
     if ((st.mode & 0o111) === 0) {
       fs.chmodSync(cachedBinPath, 0o755);
     }
-    return cachedBinPath;
+    return { binPath: cachedBinPath };
   }
 
   // 4. Remote download (edge CDN first, direct R2 fallback when using default CDN, GitHub Releases fallback).
@@ -833,7 +830,7 @@ export async function locateOrInstallXray(
   for (const src of sources) {
     try {
       const installed = await downloadAndVerify(src, opts.authToken, cachedBinPath);
-      core.info(`Installed verified xray binary to ${installed}`);
+      core.info(`Installed verified xray binary to ${installed.binPath}`);
       return installed;
     } catch (err) {
       if (err instanceof ChecksumMismatchError) {
@@ -846,4 +843,11 @@ export async function locateOrInstallXray(
   throw new Error(
     `Unable to locate or download xray (${version}, ${target}): ${errors.join("; ")}`,
   );
+}
+
+export async function locateOrInstallXray(
+  opts: LocateXrayOptions = {},
+): Promise<string> {
+  const result = await locateOrInstallXrayWithMeta(opts);
+  return result.binPath;
 }

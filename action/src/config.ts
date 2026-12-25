@@ -2,13 +2,52 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import * as core from "./core";
+import {
+  type CollectorGroup,
+  presetGroups,
+  resolveCollectorGroups,
+  type TelemetryLevel,
+} from "./groups";
 
-export type TelemetryLevel = "standard" | "minimal";
+export type { CollectorGroup, TelemetryLevel };
+export { presetGroups, resolveCollectorGroups };
+
+function isLoopbackHost(hostname: string): boolean {
+  const h = hostname.trim().toLowerCase().replace(/^\[|\]$/g, "");
+  return h === "localhost" || h === "127.0.0.1" || h === "::1";
+}
+
+export function assertHttpsUrl(
+  rawUrl: string,
+  label: string,
+  env: NodeJS.ProcessEnv = process.env,
+): URL {
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    throw new Error(`Invalid ${label} "${rawUrl}": must be a valid URL`);
+  }
+  if (
+    parsed.protocol === "https:" ||
+    (parsed.protocol === "http:" &&
+      (isLoopbackHost(parsed.hostname) ||
+        env["WARMSTASH_ALLOW_INSECURE_HTTP"] === "1"))
+  ) {
+    return parsed;
+  }
+  throw new Error(
+    `Insecure ${label} "${rawUrl}" rejected: https:// is required`,
+  );
+}
 
 export interface ActionConfig {
   githubToken: string;
   fetchStepNames: boolean;
   telemetryLevel: TelemetryLevel;
+  collect: string;
+  enabledGroups: CollectorGroup[];
+  detectCloudMetadata: boolean;
   writeSummary: boolean;
   writeHtml: boolean;
   summaryTitle: string;
@@ -25,75 +64,71 @@ export interface ActionConfig {
 }
 
 function parseBool(raw: string, defaultValue: boolean): boolean {
-  if (!raw) {
-    return defaultValue;
-  }
   const low = raw.toLowerCase();
-  if (low === "true" || low === "1" || low === "yes") {
-    return true;
-  }
-  if (low === "false" || low === "0" || low === "no") {
-    return false;
-  }
+  if (low === "true" || low === "1" || low === "yes") return true;
+  if (low === "false" || low === "0" || low === "no") return false;
   return defaultValue;
 }
 
 function parseTelemetryLevel(raw: string): TelemetryLevel {
-  return raw.toLowerCase() === "minimal" ? "minimal" : "standard";
+  const v = raw.trim().toLowerCase();
+  return v === "minimal" || v === "lite" || v === "deep" ? v : "standard";
 }
 
-function parseIntervalMs(raw: string): number {
-  const parsed = Number.parseInt(raw, 10);
-  if (!Number.isFinite(parsed)) {
-    return 1000;
-  }
-  return Math.min(5000, Math.max(250, parsed));
+function parseIntClamped(raw: string, fallback: number, min: number, max: number): number {
+  const n = Number.parseInt(raw, 10);
+  return Number.isFinite(n) ? Math.min(max, Math.max(min, n)) : fallback;
 }
 
-function parseNonNegativeInt(raw: string, defaultValue: number): number {
-  const parsed = Number.parseInt(raw, 10);
-  if (!Number.isFinite(parsed) || parsed < 0) {
-    return defaultValue;
-  }
-  return parsed;
-}
-
-export function loadConfig(): ActionConfig {
+function loadSharedConfig(enabledGroups: CollectorGroup[], detectCloudMetadata: boolean): ActionConfig {
   const rawCdn = process.env["INPUT_BINARY-CDN-URL"];
-  const binaryCdnUrl =
-    rawCdn === undefined ? "https://releases.warmstash.com" : rawCdn.trim();
   const githubToken = core.getInput("github-token");
-  if (githubToken) {
-    core.setSecret(githubToken);
-  }
-
+  if (githubToken) core.setSecret(githubToken);
   return {
     githubToken,
     fetchStepNames: parseBool(core.getInput("fetch-step-names"), true),
     telemetryLevel: parseTelemetryLevel(core.getInput("telemetry-level")),
+    collect: core.getInput("collect"),
+    enabledGroups,
+    detectCloudMetadata,
     writeSummary: parseBool(core.getInput("write-summary"), true),
     writeHtml: parseBool(core.getInput("write-html"), true),
     summaryTitle: core.getInput("summary-title"),
     reportPath: core.getInput("report-path"),
-    sampleIntervalMs: parseIntervalMs(core.getInput("sample-interval-ms")),
+    sampleIntervalMs: parseIntClamped(core.getInput("sample-interval-ms"), 1000, 250, 5000),
     artifactName: core.getInput("artifact-name"),
-    artifactRetentionDays: parseNonNegativeInt(
-      core.getInput("artifact-retention-days"),
-      0,
-    ),
+    artifactRetentionDays: parseIntClamped(core.getInput("artifact-retention-days"), 0, 0, Number.MAX_SAFE_INTEGER),
     xrayVersion: core.getInput("xray-version") || "latest",
     xrayPath: core.getInput("xray-path"),
-    binaryCdnUrl,
+    binaryCdnUrl: rawCdn === undefined ? "https://releases.warmstash.com" : rawCdn.trim(),
     uploadReport: parseBool(core.getInput("upload-report"), true),
     serverUrl: core.getInput("server-url") || "https://ingest.warmstash.com",
     oidcAudience: core.getInput("oidc-audience") || "warmstash.com",
   };
 }
 
+export function loadConfig(): ActionConfig {
+  const level = parseTelemetryLevel(core.getInput("telemetry-level"));
+  const collect = core.getInput("collect");
+  const groups = resolveCollectorGroups(level, collect, core.info);
+  return loadSharedConfig(groups, parseBool(core.getInput("detect-cloud-metadata"), true));
+}
+
+export function loadPostConfig(): ActionConfig {
+  const level = parseTelemetryLevel(core.getInput("telemetry-level"));
+  const saved = core.getState("xray_groups").trim();
+  const groups: CollectorGroup[] = saved
+    ? (saved.split(",").filter(Boolean) as CollectorGroup[])
+    : level === "minimal"
+      ? ["system"]
+      : ["system", "placement", "github", "processes", "network", "workspace"];
+  return loadSharedConfig(groups, false);
+}
+
 export function resolveStateDir(env: NodeJS.ProcessEnv = process.env): string {
-  const base = env["RUNNER_TEMP"]?.trim() || os.tmpdir();
-  const prefix = path.join(base, "warmstash-xray-");
-  const dir = fs.mkdtempSync(prefix);
+  const dir = fs.mkdtempSync(
+    path.join(env["RUNNER_TEMP"]?.trim() || os.tmpdir(), "warmstash-xray-"),
+  );
   if (process.platform !== "win32") {
     try {
       fs.chmodSync(dir, 0o700);
@@ -120,13 +155,12 @@ export function resolveOutputPaths(
   reportPathInput: string,
 ): OutputPaths {
   const trimmed = reportPathInput.trim();
-  if (!trimmed) {
-    return {
-      reportJsonPath: path.join(stateDir, "xray-report.json"),
-      reportMdPath: path.join(stateDir, "xray-summary.md"),
-      reportHtmlPath: path.join(stateDir, "xray-report.html"),
-    };
-  }
+  const base = (dir: string): OutputPaths => ({
+    reportJsonPath: path.join(dir, "xray-report.json"),
+    reportMdPath: path.join(dir, "xray-summary.md"),
+    reportHtmlPath: path.join(dir, "xray-report.html"),
+  });
+  if (!trimmed) return base(stateDir);
   const resolved = path.resolve(trimmed);
   const allowedRoots = [
     stateDir,
@@ -147,32 +181,15 @@ export function resolveOutputPaths(
     if (lst.isSymbolicLink()) {
       throw new Error(`report-path "${reportPathInput}" must not be a symlink`);
     }
-    if (!isDir) {
-      isDir = lst.isDirectory();
-    }
+    if (!isDir) isDir = lst.isDirectory();
   } catch (err) {
-    if ((err as NodeJS.ErrnoException)?.code !== "ENOENT") {
-      throw err;
-    }
+    if ((err as NodeJS.ErrnoException)?.code !== "ENOENT") throw err;
   }
-  if (isDir) {
-    return {
-      reportJsonPath: path.join(resolved, "xray-report.json"),
-      reportMdPath: path.join(resolved, "xray-summary.md"),
-      reportHtmlPath: path.join(resolved, "xray-report.html"),
-    };
-  }
-  if (resolved.endsWith(".json")) {
-    const stem = resolved.slice(0, -".json".length);
-    return {
-      reportJsonPath: resolved,
-      reportMdPath: `${stem}.md`,
-      reportHtmlPath: `${stem}.html`,
-    };
-  }
+  if (isDir) return base(resolved);
+  const stem = resolved.endsWith(".json") ? resolved.slice(0, -5) : resolved;
   return {
-    reportJsonPath: `${resolved}.json`,
-    reportMdPath: `${resolved}.md`,
-    reportHtmlPath: `${resolved}.html`,
+    reportJsonPath: `${stem}.json`,
+    reportMdPath: `${stem}.md`,
+    reportHtmlPath: `${stem}.html`,
   };
 }

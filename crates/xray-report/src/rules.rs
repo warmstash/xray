@@ -3,16 +3,26 @@
 use std::fmt::Write;
 
 use serde_json::{json, Map};
-use xray_protocol::{DiskTransport, Finding, FindingSeverity, PhaseBucket, XrayReport};
+use xray_protocol::{
+    effective_groups, has_group, CollectorGroup, DiskTransport, Finding, FindingSeverity,
+    PhaseBucket, XrayReport,
+};
 
 const MTIME_SENSITIVE_TOOLS: &[&str] = &[
     "cargo", "rustc", "make", "ninja", "cmake", "gcc", "g++", "clang", "clang++",
 ];
 
-/// Evaluates all 8 deterministic rules against `report` and sorts by `(severity, id)`.
+/// Evaluates all deterministic rules (`XRAY-001` through `XRAY-018`) against `report`,
+/// respecting enabled collector groups and sorting by `(severity, id)`.
 #[must_use]
 pub fn evaluate_findings(report: &XrayReport) -> Vec<Finding> {
     let mut findings = Vec::new();
+    let groups = effective_groups(report);
+    let has_processes = has_group(&groups, CollectorGroup::Processes);
+    let has_workspace = has_group(&groups, CollectorGroup::Workspace);
+    let has_network = has_group(&groups, CollectorGroup::Network);
+    let has_github = has_group(&groups, CollectorGroup::Github);
+
     let total_wall_ms = report
         .amdahl
         .as_ref()
@@ -28,13 +38,17 @@ pub fn evaluate_findings(report: &XrayReport) -> Vec<Finding> {
     if let Some(f) = rule_003_cache_ceiling_honesty(report, total_wall_ms) {
         findings.push(f);
     }
-    if let Some(f) = rule_004_fetch_depth_zero(report) {
-        findings.push(f);
+    if has_workspace {
+        if let Some(f) = rule_004_fetch_depth_zero(report) {
+            findings.push(f);
+        }
+        if has_processes {
+            if let Some(f) = rule_005_mtime_reset(report) {
+                findings.push(f);
+            }
+        }
+        findings.extend(rule_006_uncached_tool_output(report));
     }
-    if let Some(f) = rule_005_mtime_reset(report) {
-        findings.push(f);
-    }
-    findings.extend(rule_006_uncached_tool_output(report));
     if let Some(f) = rule_007_memory_disk_risk(report) {
         findings.push(f);
     }
@@ -56,6 +70,27 @@ pub fn evaluate_findings(report: &XrayReport) -> Vec<Finding> {
     if let Some(f) = rule_013_heavy_cache_save(report) {
         findings.push(f);
     }
+    if let Some(f) = rule_014_cgroup_limits(report, total_wall_ms) {
+        findings.push(f);
+    }
+    if has_network {
+        if let Some(f) = rule_015_tcp_retransmits(report) {
+            findings.push(f);
+        }
+    }
+    if has_processes {
+        if let Some(f) = rule_016_slow_gnu_ld_linker(report) {
+            findings.push(f);
+        }
+    }
+    if let Some(f) = rule_017_inode_headroom(report) {
+        findings.push(f);
+    }
+    if has_github {
+        if let Some(f) = rule_018_queue_wait(report) {
+            findings.push(f);
+        }
+    }
 
     findings.sort_by(|a, b| {
         severity_rank(a.severity)
@@ -74,8 +109,33 @@ const fn severity_rank(s: FindingSeverity) -> u8 {
     }
 }
 
+fn effective_cpu_and_mem(report: &XrayReport) -> (f64, u64) {
+    let eff_cpus = report
+        .cgroup
+        .as_ref()
+        .and_then(|c| c.cpu_quota_cores)
+        .filter(|&q| q > 0.0)
+        .map_or(f64::from(report.hardware.logical_cpus), |q| {
+            q.min(f64::from(report.hardware.logical_cpus.max(1)))
+        });
+    let eff_mem = report
+        .cgroup
+        .as_ref()
+        .and_then(|c| c.mem_limit_mib)
+        .filter(|&m| m > 0)
+        .map_or(report.hardware.mem_total_mib, |m| {
+            if report.hardware.mem_total_mib > 0 {
+                m.min(report.hardware.mem_total_mib)
+            } else {
+                m
+            }
+        });
+    (eff_cpus, eff_mem)
+}
+
 fn rule_001_single_core_overprovisioned(report: &XrayReport) -> Option<Finding> {
-    let cpus = report.hardware.logical_cpus;
+    let (eff_cpus_f, eff_mem_mib) = effective_cpu_and_mem(report);
+    let cpus = eff_cpus_f.round() as u32;
     if cpus < 2 || report.samples.is_empty() {
         return None;
     }
@@ -101,8 +161,7 @@ fn rule_001_single_core_overprovisioned(report: &XrayReport) -> Option<Finding> 
     let (avg_active, p95_active) = weighted_cpu_stats(report);
 
     if cpus >= 4 {
-        let mem_ok = report.hardware.mem_total_mib > 0
-            && (peak_mem_mib as f64) <= (report.hardware.mem_total_mib as f64 * 0.60);
+        let mem_ok = eff_mem_mib > 0 && (peak_mem_mib as f64) <= (eff_mem_mib as f64 * 0.60);
         if active_dur_ms >= 30_000 && avg_active <= 1.6 && p95_active <= 2.2 && mem_ok {
             let mut evidence = Map::new();
             evidence.insert("logical_cpus".to_string(), json!(cpus));
@@ -741,10 +800,10 @@ fn rule_011_unused_ephemeral_mnt(report: &XrayReport, interval_s: f64) -> Option
 }
 
 fn rule_012_runner_rightsizing(report: &XrayReport, total_wall_ms: u64) -> Option<Finding> {
-    if total_wall_ms < 30_000 || report.samples.is_empty() || report.hardware.logical_cpus == 0 {
+    let (cpus, eff_mem_mib) = effective_cpu_and_mem(report);
+    if total_wall_ms < 30_000 || report.samples.is_empty() || cpus <= 0.0 {
         return None;
     }
-    let cpus = f64::from(report.hardware.logical_cpus);
     let (avg_active, p95_active) = weighted_cpu_stats(report);
     let cpu_peak_pct = (p95_active / cpus * 100.0).clamp(0.0, 100.0);
     let peak_mem_mib = report
@@ -753,8 +812,8 @@ fn rule_012_runner_rightsizing(report: &XrayReport, total_wall_ms: u64) -> Optio
         .map(|s| s.mem_used_mib)
         .max()
         .unwrap_or(0);
-    let ram_pct = if report.hardware.mem_total_mib > 0 {
-        (peak_mem_mib as f64 / report.hardware.mem_total_mib as f64 * 100.0).clamp(0.0, 100.0)
+    let ram_pct = if eff_mem_mib > 0 {
+        (peak_mem_mib as f64 / eff_mem_mib as f64 * 100.0).clamp(0.0, 100.0)
     } else {
         0.0
     };
@@ -863,6 +922,177 @@ fn rule_013_heavy_cache_save(report: &XrayReport) -> Option<Finding> {
         evidence,
         recommendation:
             "Prune transient/rebuildable files from cached paths or tighten cache keys so saves do not upload large cold blobs."
+                .to_string(),
+    })
+}
+
+fn rule_014_cgroup_limits(report: &XrayReport, total_wall_ms: u64) -> Option<Finding> {
+    let cg = report.cgroup.as_ref()?;
+    let oom_kills = cg.mem_oom_kill_events.unwrap_or(0);
+    let throttled_ms = cg.cpu_throttled_ms.unwrap_or(0);
+    let throttled_pct = if total_wall_ms > 0 {
+        throttled_ms as f64 / total_wall_ms as f64 * 100.0
+    } else {
+        0.0
+    };
+    if oom_kills == 0 && (throttled_ms < 5_000 || throttled_pct < 10.0) {
+        return None;
+    }
+    let severity = if oom_kills > 0 {
+        FindingSeverity::Critical
+    } else {
+        FindingSeverity::Warning
+    };
+    let mut evidence = Map::new();
+    evidence.insert("oom_kill_events".to_string(), json!(oom_kills));
+    evidence.insert("cpu_throttled_ms".to_string(), json!(throttled_ms));
+    evidence.insert(
+        "cpu_throttled_pct".to_string(),
+        json!(round2(throttled_pct)),
+    );
+    if let Some(q) = cg.cpu_quota_cores {
+        evidence.insert("cpu_quota_cores".to_string(), json!(q));
+    }
+    if let Some(m) = cg.mem_limit_mib {
+        evidence.insert("mem_limit_mib".to_string(), json!(m));
+    }
+    let (title, summary, recommendation) = if oom_kills > 0 {
+        (
+            "Container cgroup OOM kill detected",
+            format!("cgroup recorded {oom_kills} OOM kill event(s) during this job."),
+            "Raise container memory limits or lower build/test parallelism to prevent OOM kills.",
+        )
+    } else {
+        (
+            "Container cgroup CPU throttling detected",
+            format!(
+                "Processes were CFS-throttled for {:.1}s ({throttled_pct:.1}% of job wall-clock).",
+                throttled_ms as f64 / 1000.0,
+            ),
+            "Increase container CPU quota or align compiler/test thread counts with the cgroup limit.",
+        )
+    };
+    Some(Finding {
+        id: "XRAY-014".to_string(),
+        severity,
+        title: title.to_string(),
+        summary,
+        evidence,
+        recommendation: recommendation.to_string(),
+    })
+}
+
+fn rule_015_tcp_retransmits(report: &XrayReport) -> Option<Finding> {
+    let nh = report.network_health.as_ref()?;
+    if nh.tcp_out_segs < 500 || nh.tcp_retrans_pct < 2.0 {
+        return None;
+    }
+    let mut evidence = Map::new();
+    evidence.insert("tcp_retrans_segs".to_string(), json!(nh.tcp_retrans_segs));
+    evidence.insert("tcp_out_segs".to_string(), json!(nh.tcp_out_segs));
+    evidence.insert("tcp_retrans_pct".to_string(), json!(nh.tcp_retrans_pct));
+    Some(Finding {
+        id: "XRAY-015".to_string(),
+        severity: FindingSeverity::Warning,
+        title: "Elevated TCP retransmit rate during job".to_string(),
+        summary: format!(
+            "TCP retransmits hit {:.2}% ({} / {} segments).",
+            nh.tcp_retrans_pct, nh.tcp_retrans_segs, nh.tcp_out_segs,
+        ),
+        evidence,
+        recommendation:
+            "Check network congestion, regional registry/mirror locality, or proxy saturation before blaming build tools."
+                .to_string(),
+    })
+}
+
+fn rule_016_slow_gnu_ld_linker(report: &XrayReport) -> Option<Finding> {
+    let ls = report.linker_summary.as_ref()?;
+    let dominant = ls.dominant_linker.as_deref()?;
+    if !matches!(dominant, "ld" | "ld.bfd") {
+        return None;
+    }
+    if ls.link_duration_ms < 15_000 && ls.link_peak_rss_mib < 2_048 {
+        return None;
+    }
+    let mut evidence = Map::new();
+    evidence.insert("dominant_linker".to_string(), json!(dominant));
+    evidence.insert("link_duration_ms".to_string(), json!(ls.link_duration_ms));
+    evidence.insert("link_peak_rss_mib".to_string(), json!(ls.link_peak_rss_mib));
+    Some(Finding {
+        id: "XRAY-016".to_string(),
+        severity: FindingSeverity::Tip,
+        title: "Slow legacy GNU ld linker detected".to_string(),
+        summary: format!(
+            "`{dominant}` ran for {:.1}s across {} invocation(s) (peak RSS {} MiB).",
+            ls.link_duration_ms as f64 / 1000.0,
+            ls.link_invocations,
+            ls.link_peak_rss_mib,
+        ),
+        evidence,
+        recommendation:
+            "Switch to `lld` or `mold` (`-fuse-ld=mold` / `-fuse-ld=lld`) to cut link time and peak memory substantially."
+                .to_string(),
+    })
+}
+
+fn rule_017_inode_headroom(report: &XrayReport) -> Option<Finding> {
+    let root = report.storage.mounts.iter().find(|m| m.path == "/")?;
+    let total = root.inodes_total.filter(|&t| t > 0)?;
+    let avail = root.min_avail_inodes?;
+    let free_pct = avail as f64 / total as f64 * 100.0;
+    if avail >= 50_000 && free_pct >= 5.0 {
+        return None;
+    }
+    let severity = if avail < 10_000 || free_pct < 1.0 {
+        FindingSeverity::Critical
+    } else {
+        FindingSeverity::Warning
+    };
+    let mut evidence = Map::new();
+    evidence.insert("min_avail_inodes".to_string(), json!(avail));
+    evidence.insert("inodes_total".to_string(), json!(total));
+    evidence.insert("free_inodes_pct".to_string(), json!(round2(free_pct)));
+    Some(Finding {
+        id: "XRAY-017".to_string(),
+        severity,
+        title: "Low root filesystem inode headroom".to_string(),
+        summary: format!(
+            "Minimum free inodes on `/` dropped to {avail} ({free_pct:.1}% of {total})."
+        ),
+        evidence,
+        recommendation:
+            "Clean up large small-file trees (`node_modules`, Cargo build artifacts, temp caches) or redirect scratch outputs to `/mnt`."
+                .to_string(),
+    })
+}
+
+fn rule_018_queue_wait(report: &XrayReport) -> Option<Finding> {
+    let queue_ms = report.run_context.queue_wait_ms?;
+    let job_ms = report.run_context.job_duration_ms;
+    if queue_ms < 60_000 || queue_ms.saturating_mul(4) < job_ms {
+        return None;
+    }
+    let severity = if queue_ms >= 300_000 {
+        FindingSeverity::Warning
+    } else {
+        FindingSeverity::Info
+    };
+    let mut evidence = Map::new();
+    evidence.insert("queue_wait_ms".to_string(), json!(queue_ms));
+    evidence.insert("job_duration_ms".to_string(), json!(job_ms));
+    Some(Finding {
+        id: "XRAY-018".to_string(),
+        severity,
+        title: "High runner queue wait time".to_string(),
+        summary: format!(
+            "Job waited {:.1}s in queue before starting ({:.1}s execution).",
+            queue_ms as f64 / 1000.0,
+            job_ms as f64 / 1000.0,
+        ),
+        evidence,
+        recommendation:
+            "Investigate runner pool concurrency, autoscaler cold-start latency, or peak-hour hosted runner queueing."
                 .to_string(),
     })
 }
