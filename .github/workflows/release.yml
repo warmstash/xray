@@ -417,16 +417,7 @@ jobs:
             for dist_file in action.yml README.md LICENSE-APACHE LICENSE-MIT dist/bundle.js dist/pre.js dist/main.js dist/post.js; do
               if [[ "$dist_file" == "action.yml" ]]; then
                 blob_sha="$(
-                  git show "${TARGET_SHA}:${dist_file}" | python3 -c '
-                  import re, sys
-                  tag = sys.argv[1]
-                  text = sys.stdin.read()
-                  pat = re.compile(r"(  xray-version:\n(?:    [^\n]+\n)*?    default: )(\x27latest\x27|\"latest\"|latest)(\n)")
-                  new_text, count = pat.subn(f"\\g<1>\x27{tag}\x27\\g<3>", text, count=1)
-                  if count != 1:
-                      raise SystemExit(f"expected exactly 1 xray-version default: latest replacement, got {count}")
-                  sys.stdout.write(new_text)
-                  ' "$TAG" | git hash-object -w --stdin
+                  git show "${TARGET_SHA}:${dist_file}" | python3 -c 'import re, sys; tag = sys.argv[1]; text = sys.stdin.read(); new_text, count = re.subn(r"(  xray-version:\n(?:    [^\n]+\n)*?    default: )(\x27latest\x27|\"latest\"|latest)(\n)", lambda m: m.group(1) + chr(39) + tag + chr(39) + m.group(3), text, count=1); assert count == 1, f"expected 1 replacement, got {count}"; sys.stdout.write(new_text)' "$TAG" | git hash-object -w --stdin
                 )"
               else
                 blob_sha="$(git rev-parse "${TARGET_SHA}:${dist_file}")"
