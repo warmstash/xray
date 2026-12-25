@@ -64,7 +64,30 @@ function readInitOutputs(stateDir: string): HardwareOutputs | null {
   }
 }
 
-function buildMinimalToolEnv(): Record<string, string> {
+const PROVIDER_MARKER_ENV_KEYS = [
+  "BLACKSMITH_ENV",
+  "BLACKSMITH_REGION",
+  "STICKYDISK_MOUNT",
+  "NSC_CACHE_PATH",
+  "NSC_RUNNER_ID",
+  "RUNS_ON_RUNNER_NAME",
+  "RUNS_ON_INSTANCE_TYPE",
+  "RUNS_ON_AWS_REGION",
+  "WARPBUILD_RUNNER_VER",
+  "WARPBUILD_RUNNER_ID",
+  "WARP_CACHE_URL",
+  "UBICLOUD_RUNNER_ID",
+  "UBICLOUD_PROJECT",
+  "DEPOT_RUNNER_ID",
+  "DEPOT_BUILD_ID",
+  "TENKI_RUNNER_ID",
+  "BUILDJET_RUNNER_ID",
+  "CIRRUS_RUNNER_ID",
+] as const;
+
+export function buildMinimalToolEnv(
+  env: NodeJS.ProcessEnv = process.env,
+): Record<string, string> {
   const allow = new Set([
     "PATH",
     "HOME",
@@ -75,6 +98,14 @@ function buildMinimalToolEnv(): Record<string, string> {
     "LC_ALL",
     "LC_CTYPE",
     "GITHUB_WORKSPACE",
+    "GITHUB_REPOSITORY",
+    "GITHUB_WORKFLOW",
+    "GITHUB_JOB",
+    "GITHUB_RUN_ID",
+    "GITHUB_RUN_ATTEMPT",
+    "GITHUB_EVENT_NAME",
+    "GITHUB_REF",
+    "RUNNER_NAME",
     "RUNNER_TEMP",
     "RUNNER_OS",
     "RUNNER_ARCH",
@@ -83,9 +114,14 @@ function buildMinimalToolEnv(): Record<string, string> {
     "ImageVersion",
   ]);
   const out: Record<string, string> = {};
-  for (const [k, v] of Object.entries(process.env)) {
+  for (const [k, v] of Object.entries(env)) {
     if (v !== undefined && (allow.has(k) || k.startsWith("LC_"))) {
       out[k] = v;
+    }
+  }
+  for (const k of PROVIDER_MARKER_ENV_KEYS) {
+    if (env[k] !== undefined) {
+      out[k] = "1";
     }
   }
   return out;

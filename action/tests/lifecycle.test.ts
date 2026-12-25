@@ -4,7 +4,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import * as assert from "node:assert/strict";
 import { before, describe, it } from "node:test";
-import { runMain, runPost, runPre } from "../src/lifecycle";
+import { buildMinimalToolEnv, runMain, runPost, runPre } from "../src/lifecycle";
 
 const REAL_BIN = path.resolve(__dirname, "../../target/release/xray");
 
@@ -79,6 +79,41 @@ describe("lifecycle & chaos tests", () => {
     }
   });
 
+  it("buildMinimalToolEnv preserves GHA metadata and provider markers without secrets", () => {
+    const filtered = buildMinimalToolEnv({
+      PATH: "/usr/bin",
+      LANG: "C.UTF-8",
+      LC_NUMERIC: "C",
+      GITHUB_JOB: "warmstash",
+      GITHUB_RUN_ID: "987654",
+      GITHUB_RUN_ATTEMPT: "2",
+      GITHUB_REPOSITORY: "warmstash/testing-faster-github-action-cache",
+      GITHUB_WORKFLOW: "Bench TS",
+      GITHUB_EVENT_NAME: "workflow_dispatch",
+      GITHUB_REF: "refs/heads/main",
+      RUNNER_NAME: "gh-runner-1",
+      BLACKSMITH_ENV: "sensitive-region-value",
+      GITHUB_TOKEN: "ghs_secret",
+      ACTIONS_ID_TOKEN_REQUEST_TOKEN: "oidc_secret",
+      ARBITRARY_SECRET: "do-not-leak",
+    });
+
+    assert.equal(filtered["PATH"], "/usr/bin");
+    assert.equal(filtered["LC_NUMERIC"], "C");
+    assert.equal(filtered["GITHUB_JOB"], "warmstash");
+    assert.equal(filtered["GITHUB_RUN_ID"], "987654");
+    assert.equal(filtered["GITHUB_RUN_ATTEMPT"], "2");
+    assert.equal(filtered["GITHUB_REPOSITORY"], "warmstash/testing-faster-github-action-cache");
+    assert.equal(filtered["GITHUB_WORKFLOW"], "Bench TS");
+    assert.equal(filtered["GITHUB_EVENT_NAME"], "workflow_dispatch");
+    assert.equal(filtered["GITHUB_REF"], "refs/heads/main");
+    assert.equal(filtered["RUNNER_NAME"], "gh-runner-1");
+    assert.equal(filtered["BLACKSMITH_ENV"], "1");
+    assert.equal(filtered["GITHUB_TOKEN"], undefined);
+    assert.equal(filtered["ACTIONS_ID_TOKEN_REQUEST_TOKEN"], undefined);
+    assert.equal(filtered["ARBITRARY_SECRET"], undefined);
+  });
+
   it("runs full Linux happy path with real xray binary", async () => {
     if (!fs.existsSync(REAL_BIN)) {
       throw new Error(`Expected compiled binary at ${REAL_BIN}`);
@@ -86,6 +121,9 @@ describe("lifecycle & chaos tests", () => {
     const tmp = makeTempDir("xray-lc-happy-");
     const restore = resetEnv(tmp, {
       "INPUT_XRAY-PATH": REAL_BIN,
+      GITHUB_JOB: "warmstash",
+      GITHUB_RUN_ID: "123456",
+      GITHUB_RUN_ATTEMPT: "1",
     });
     try {
       await runPre({ platform: "linux", arch: process.arch });
@@ -115,8 +153,19 @@ describe("lifecycle & chaos tests", () => {
 
       const report = JSON.parse(
         fs.readFileSync(outputs["report-json-path"] ?? "", "utf8"),
-      ) as { schema_version: string; samples: unknown[] };
+      ) as {
+        schema_version: string;
+        samples: unknown[];
+        run_context: {
+          job_id_hint: string | null;
+          run_id: number | null;
+          run_attempt: number | null;
+        };
+      };
       assert.equal(report.schema_version, "1.0");
+      assert.equal(report.run_context.job_id_hint, "warmstash");
+      assert.equal(report.run_context.run_id, 123456);
+      assert.equal(report.run_context.run_attempt, 1);
       assert.ok(report.samples.length >= 2);
 
       const summary = fs.readFileSync(
