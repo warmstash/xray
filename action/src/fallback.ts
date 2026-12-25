@@ -1,6 +1,6 @@
-import * as fs from "node:fs";
-import * as os from "node:os";
-import * as path from "node:path";
+import { mkdirSync, readFileSync, statfsSync, writeFileSync } from "node:fs";
+import { cpus as osCpus, release as osRelease, totalmem } from "node:os";
+import { dirname, join } from "node:path";
 import type { ApiStepsInput } from "./api";
 import type { ActionConfig } from "./config";
 import { resolveOutputPaths } from "./config";
@@ -18,9 +18,9 @@ export interface FallbackInit {
   preStartedAtMs: number;
 }
 
-const initPath = (dir: string) => path.join(dir, "fallback-init.json");
+const initPath = (dir: string) => join(dir, "fallback-init.json");
 
-const setOutputs = (pairs: Array<[string, string | number | undefined | null]>) => {
+export const setOutputs = (pairs: Array<[string, string | number | undefined | null]>) => {
   for (const [k, v] of pairs) {
     if (v !== undefined && v !== null && v !== "") core.setOutput(k, String(v));
   }
@@ -31,26 +31,26 @@ export function runFallbackPre(
   platform: NodeJS.Platform,
   arch: string,
 ): FallbackInit {
-  fs.mkdirSync(stateDir, { recursive: true });
-  const cpus = os.cpus();
+  mkdirSync(stateDir, { recursive: true });
+  const cpus = osCpus();
   const nowMs = Date.now();
   const info: FallbackInit = {
     osFamily: platform === "darwin" ? "darwin" : "windows",
     arch,
     cpuModel: cpus[0]?.model?.trim() || `${platform}-${arch}`,
     cpuCores: Math.max(1, cpus.length),
-    memTotalMib: Math.floor(os.totalmem() / 1_048_576),
-    kernelRelease: os.release(),
+    memTotalMib: Math.floor(totalmem() / 1_048_576),
+    kernelRelease: osRelease(),
     preStartedAtUtc: new Date(nowMs).toISOString(),
     preStartedAtMs: nowMs,
   };
-  fs.writeFileSync(initPath(stateDir), JSON.stringify(info), "utf8");
+  writeFileSync(initPath(stateDir), JSON.stringify(info), "utf8");
   return info;
 }
 
 export function readFallbackInit(stateDir: string): FallbackInit | null {
   try {
-    return JSON.parse(fs.readFileSync(initPath(stateDir), "utf8")) as FallbackInit;
+    return JSON.parse(readFileSync(initPath(stateDir), "utf8")) as FallbackInit;
   } catch {
     return null;
   }
@@ -108,19 +108,18 @@ export function runFallbackMain(stateDir: string): void {
   );
 }
 
-const KNOWN_PROVIDERS =
-  "blacksmith:blacksmith nscloud:namespace namespace:namespace runs-on:runs-on warpbuild:warpbuild ubicloud:ubicloud depot:depot tenki:tenki buildjet:buildjet cirrus:cirrus".split(
-    " ",
-  );
-
 function inferFallbackProvider(runnerEnv?: string, runnerName?: string) {
+  const knownProviders =
+    "blacksmith:blacksmith nscloud:namespace namespace:namespace runs-on:runs-on warpbuild:warpbuild ubicloud:ubicloud depot:depot tenki:tenki buildjet:buildjet cirrus:cirrus".split(
+      " ",
+    );
   const env = runnerEnv?.trim().toLowerCase() ?? "";
   const name = runnerName?.trim() ?? "";
   const low = name.toLowerCase();
   if (low.startsWith("github actions")) {
     return { provider: "github-hosted", confidence: "high", evidence: [`runner_name:${name}`] };
   }
-  for (const pair of KNOWN_PROVIDERS) {
+  for (const pair of knownProviders) {
     const [needle, id] = pair.split(":");
     if (needle && id && low.includes(needle)) {
       return { provider: id, confidence: "medium", evidence: [`runner_name:${name}`] };
@@ -158,7 +157,7 @@ const ZERO_STEP = {
 
 function statRootMount() {
   try {
-    const st = fs.statfsSync("/");
+    const st = statfsSync("/");
     const b = Number(st.bsize);
     const total = Math.floor((Number(st.blocks) * b) / 1_048_576);
     const avail = Math.floor((Number(st.bavail) * b) / 1_048_576);
@@ -323,10 +322,10 @@ export function runFallbackPost(
     "",
   ].join("\n");
 
-  fs.mkdirSync(path.dirname(reportJsonPath), { recursive: true });
-  fs.mkdirSync(path.dirname(reportMdPath), { recursive: true });
-  fs.writeFileSync(reportJsonPath, JSON.stringify(report), "utf8");
-  fs.writeFileSync(reportMdPath, md, "utf8");
+  mkdirSync(dirname(reportJsonPath), { recursive: true });
+  mkdirSync(dirname(reportMdPath), { recursive: true });
+  writeFileSync(reportJsonPath, JSON.stringify(report), "utf8");
+  writeFileSync(reportMdPath, md, "utf8");
   if (config.writeSummary) core.appendSummary(md);
 
   emitHardwareOutputs({

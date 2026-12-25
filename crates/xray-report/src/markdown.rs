@@ -1726,7 +1726,7 @@ fn escape_code(raw: &str) -> String {
         .replace('>', "&gt;")
 }
 
-fn escape_table_cell(raw: &str) -> String {
+pub(crate) fn escape_table_cell(raw: &str) -> String {
     sanitize_plain(raw)
         .replace('|', "\\|")
         .replace('`', "'")

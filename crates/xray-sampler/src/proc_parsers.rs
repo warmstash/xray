@@ -2,6 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 
+use serde::Deserialize;
 use xray_protocol::{CgroupLimits, DiskDevSample, DiskTransport, MachinePlacement, NetIfaceSample};
 
 /// Cumulative CPU jiffies from a `/proc/stat` line.
@@ -1063,25 +1064,74 @@ fn is_gcp_zone(s: &str) -> bool {
         && parts[2].bytes().all(|b| b.is_ascii_lowercase())
 }
 
+#[derive(Debug, Default, Deserialize)]
+struct CloudInitDoc {
+    #[serde(default)]
+    v1: Option<CloudInitV1>,
+    #[serde(default)]
+    ds: Option<CloudInitDs>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct CloudInitV1 {
+    #[serde(default, alias = "cloud-name")]
+    cloud_name: Option<String>,
+    #[serde(default)]
+    region: Option<String>,
+    #[serde(default, alias = "availability-zone")]
+    availability_zone: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct CloudInitDs {
+    #[serde(default)]
+    meta_data: Option<CloudInitMeta>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct CloudInitMeta {
+    #[serde(default, alias = "instance-type")]
+    instance_type: Option<String>,
+    #[serde(default)]
+    imds: Option<CloudInitImds>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct CloudInitImds {
+    #[serde(default)]
+    compute: Option<CloudInitAzureCompute>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct CloudInitAzureCompute {
+    #[serde(default)]
+    location: Option<String>,
+    #[serde(default)]
+    zone: Option<String>,
+    #[serde(default, rename = "vmSize")]
+    vm_size: Option<String>,
+    #[serde(default)]
+    priority: Option<String>,
+}
+
 /// Parses non-secret placement metadata from `/run/cloud-init/instance-data.json`.
 /// Never reads or emits instance IDs, account IDs, private IPs, SSH keys, or user-data.
 #[must_use]
 pub fn parse_cloud_init_instance_data(text: &str) -> Option<MachinePlacement> {
-    let val: serde_json::Value = serde_json::from_str(text).ok()?;
-    let v1 = val.get("v1");
-    let ds_meta = val.get("ds").and_then(|d| d.get("meta_data"));
+    let doc: CloudInitDoc = serde_json::from_slice(text.as_bytes()).ok()?;
+    let v1 = doc.v1.as_ref();
+    let ds_meta = doc.ds.as_ref().and_then(|d| d.meta_data.as_ref());
     let azure_compute = ds_meta
-        .and_then(|m| m.get("imds"))
-        .and_then(|i| i.get("compute"));
+        .and_then(|m| m.imds.as_ref())
+        .and_then(|i| i.compute.as_ref());
 
-    let clean_str = |opt: Option<&serde_json::Value>| -> Option<String> {
-        let s = opt?.as_str()?.trim();
+    let clean_str = |opt: Option<&str>| -> Option<String> {
+        let s = opt?.trim();
         (is_safe_placement_token(s) && !s.eq_ignore_ascii_case("none") && s != "n/a")
             .then(|| s.to_string())
     };
 
-    let raw_cloud = clean_str(v1.and_then(|v| v.get("cloud_name")))
-        .or_else(|| clean_str(v1.and_then(|v| v.get("cloud-name"))));
+    let raw_cloud = clean_str(v1.and_then(|v| v.cloud_name.as_deref()));
     let cloud_provider = raw_cloud
         .as_deref()
         .map(|c| match c.to_ascii_lowercase().as_str() {
@@ -1094,16 +1144,12 @@ pub fn parse_cloud_init_instance_data(text: &str) -> Option<MachinePlacement> {
             other => other.to_string(),
         });
 
-    let region = clean_str(v1.and_then(|v| v.get("region")))
-        .or_else(|| clean_str(azure_compute.and_then(|c| c.get("location"))))
+    let region = clean_str(v1.and_then(|v| v.region.as_deref()))
+        .or_else(|| clean_str(azure_compute.and_then(|c| c.location.as_deref())))
         .map(|s| s.to_ascii_lowercase());
     let availability_zone = v1
-        .and_then(|v| {
-            v.get("availability_zone")
-                .or_else(|| v.get("availability-zone"))
-        })
-        .or_else(|| azure_compute.and_then(|c| c.get("zone")))
-        .and_then(serde_json::Value::as_str)
+        .and_then(|v| v.availability_zone.as_deref())
+        .or_else(|| azure_compute.and_then(|c| c.zone.as_deref()))
         .map(str::trim)
         .filter(|z| {
             !z.is_empty()
@@ -1114,10 +1160,9 @@ pub fn parse_cloud_init_instance_data(text: &str) -> Option<MachinePlacement> {
                     .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
         })
         .map(str::to_string);
-    let instance_type = clean_str(ds_meta.and_then(|m| m.get("instance-type")))
-        .or_else(|| clean_str(ds_meta.and_then(|m| m.get("instance_type"))))
-        .or_else(|| clean_str(azure_compute.and_then(|c| c.get("vmSize"))));
-    let capacity_type = clean_str(azure_compute.and_then(|c| c.get("priority"))).map(|p| {
+    let instance_type = clean_str(ds_meta.and_then(|m| m.instance_type.as_deref()))
+        .or_else(|| clean_str(azure_compute.and_then(|c| c.vm_size.as_deref())));
+    let capacity_type = clean_str(azure_compute.and_then(|c| c.priority.as_deref())).map(|p| {
         if p.eq_ignore_ascii_case("spot") {
             "spot".to_string()
         } else {

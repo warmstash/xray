@@ -19,8 +19,6 @@ const ALL_GROUPS_ORDERED: readonly CollectorGroup[] = [
   "tools",
 ];
 
-const GROUP_SET = new Set<string>(ALL_GROUPS_ORDERED);
-
 export function presetGroups(level: TelemetryLevel): CollectorGroup[] {
   switch (level) {
     case "minimal":
@@ -43,7 +41,9 @@ export function presetGroups(level: TelemetryLevel): CollectorGroup[] {
 
 function parseGroupToken(raw: string): CollectorGroup | null {
   const norm = raw.trim().toLowerCase().replace(/-/g, "_");
-  return GROUP_SET.has(norm) ? (norm as CollectorGroup) : null;
+  return (ALL_GROUPS_ORDERED as readonly string[]).includes(norm)
+    ? (norm as CollectorGroup)
+    : null;
 }
 
 /**

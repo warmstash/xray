@@ -1,6 +1,6 @@
 import { execFileSync } from "node:child_process";
-import * as fs from "node:fs";
-import * as zlib from "node:zlib";
+import { existsSync, readFileSync } from "node:fs";
+import { constants as zlibConstants, zstdCompressSync } from "node:zlib";
 import { assertHttpsUrl } from "./config";
 import * as core from "./core";
 
@@ -12,16 +12,6 @@ export interface UploadReportOptions {
   fetchImpl?: typeof fetch;
   timeoutMs?: number;
   preMintedToken?: string | null;
-}
-
-interface NativeZstdCompressZlib {
-  zstdCompressSync?: (
-    buf: Buffer,
-    options?: { params?: Record<number, number> },
-  ) => Buffer;
-  constants?: {
-    ZSTD_c_compressionLevel?: number;
-  };
 }
 
 export async function mintOidcToken(
@@ -60,14 +50,14 @@ export async function mintOidcToken(
 }
 
 function tryCompressZstd(raw: Buffer): Buffer | null {
-  const native = zlib as unknown as NativeZstdCompressZlib;
-  if (typeof native.zstdCompressSync === "function") {
+  if (typeof zstdCompressSync === "function") {
     try {
-      const levelKey = native.constants?.ZSTD_c_compressionLevel;
+      const levelKey = (zlibConstants as { ZSTD_c_compressionLevel?: number })
+        .ZSTD_c_compressionLevel;
       const out =
         typeof levelKey === "number"
-          ? native.zstdCompressSync(raw, { params: { [levelKey]: 3 } })
-          : native.zstdCompressSync(raw);
+          ? zstdCompressSync(raw, { params: { [levelKey]: 3 } })
+          : zstdCompressSync(raw);
       return out.length > 0 && out.length < raw.length ? Buffer.from(out) : null;
     } catch {
       // Fall through to CLI fallback.
@@ -104,7 +94,7 @@ export async function uploadXrayReport(
   const fetchImpl = opts.fetchImpl ?? fetch;
   const timeoutMs = opts.timeoutMs ?? 5000;
   const rawBase = opts.serverUrl.trim().replace(/\/+$/, "");
-  if (!rawBase || !fs.existsSync(opts.reportJsonPath)) {
+  if (!rawBase || !existsSync(opts.reportJsonPath)) {
     return false;
   }
   let baseUrl: string;
@@ -132,7 +122,7 @@ export async function uploadXrayReport(
       core.info("xray: cloud upload skipped (OIDC token unavailable)");
       return false;
     }
-    const raw = fs.readFileSync(opts.reportJsonPath);
+    const raw = readFileSync(opts.reportJsonPath);
     const compressed = tryCompressZstd(raw);
     const headers: Record<string, string> = {
       Authorization: `Bearer ${token}`,

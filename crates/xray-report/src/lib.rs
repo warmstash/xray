@@ -24,12 +24,14 @@ use xray_protocol::{
 
 pub use badges::{badge_display_label, classify_bottleneck_badge};
 pub use buckets::{bucket_display_label, bucket_stage_code, classify_step_bucket, compute_amdahl};
-pub use diff::{diff_reports, render_diff_markdown, ReportDiff, StepDiff};
+pub use diff::{
+    diff_report_inputs, diff_reports, render_diff_markdown, DiffReportInput, ReportDiff, StepDiff,
+};
 pub use forensics::{
     reconcile_forensics_with_steps, run_tool_traces, run_workspace_forensics,
     run_workspace_forensics_ext,
 };
-pub use html::render_html_report;
+pub use html::{render_html_report, render_html_report_from_json};
 pub use markdown::render_markdown_summary;
 pub use providers::{
     detect_runner_provider, infer_cloud_from_asn, resolve_machine_placement, PlacementResolveInput,
@@ -86,7 +88,8 @@ pub fn parse_annotations_text(text: &str) -> BTreeMap<String, String> {
         if trimmed.is_empty() {
             continue;
         }
-        let pair = if let Ok(entry) = serde_json::from_str::<AnnotationEntry>(trimmed) {
+        let pair = if let Ok(entry) = serde_json::from_slice::<AnnotationEntry>(trimmed.as_bytes())
+        {
             Some((entry.key, entry.value))
         } else {
             trimmed
@@ -123,24 +126,6 @@ fn sanitize_annotation_field(raw: &str, max_chars: usize) -> String {
 
 /// Redacts common credential/token patterns in free-form step names, markers, and annotations.
 pub(crate) fn redact_embedded_secrets(input: &str) -> String {
-    const PREFIXES: &[&str] = &[
-        "ghp_",
-        "gho_",
-        "ghs_",
-        "ghu_",
-        "github_pat_",
-        "glpat-",
-        "glc_",
-        "akia",
-        "asia",
-        "aiza",
-        "npm_",
-        "pypi-",
-        "whsec_",
-        "sk-",
-        "xox",
-        "eyj",
-    ];
     let mut out = String::with_capacity(input.len());
     let mut prev_bearer = false;
     for (idx, chunk) in input.split_whitespace().enumerate() {
@@ -152,7 +137,7 @@ pub(crate) fn redact_embedded_secrets(input: &str) -> String {
             .trim_matches(|c: char| matches!(c, '"' | '\'' | ',' | ';' | ')' | '(' | ']' | '['));
         let tok_lower = trimmed_tok.to_ascii_lowercase();
         let is_secret = prev_bearer
-            || PREFIXES.iter().any(|p| tok_lower.contains(p))
+            || has_secret_prefix_at_boundary(&tok_lower)
             || (tok_lower.starts_with("basic ") && chunk.len() > 16);
         prev_bearer = lower == "bearer";
         if is_secret {
@@ -162,6 +147,65 @@ pub(crate) fn redact_embedded_secrets(input: &str) -> String {
         }
     }
     out
+}
+
+fn has_secret_prefix_at_boundary(tok_lower: &str) -> bool {
+    const UNAMBIGUOUS_PREFIXES: &[&str] = &[
+        "ghp_",
+        "gho_",
+        "ghs_",
+        "ghu_",
+        "github_pat_",
+        "glpat-",
+        "glc_",
+        "npm_",
+        "pypi-",
+        "whsec_",
+    ];
+    let bytes = tok_lower.as_bytes();
+    for i in 0..bytes.len() {
+        if i > 0
+            && !matches!(
+                bytes[i - 1],
+                b'=' | b':'
+                    | b'/'
+                    | b'@'
+                    | b'?'
+                    | b'&'
+                    | b','
+                    | b';'
+                    | b'"'
+                    | b'\''
+                    | b'('
+                    | b'['
+                    | b'{'
+            )
+        {
+            continue;
+        }
+        let rest = &tok_lower[i..];
+        if UNAMBIGUOUS_PREFIXES
+            .iter()
+            .any(|p| rest.starts_with(p) && rest.len() >= p.len() + 4)
+        {
+            return true;
+        }
+        if (rest.starts_with("sk-") && rest.len() >= 12)
+            || ((rest.starts_with("xoxb-")
+                || rest.starts_with("xoxp-")
+                || rest.starts_with("xoxa-")
+                || rest.starts_with("xoxr-")
+                || rest.starts_with("xoxs-"))
+                && rest.len() >= 10)
+            || (rest.starts_with("xox") && rest.len() >= 14)
+            || (rest.starts_with("eyj") && rest.len() >= 16 && rest.contains('.'))
+            || ((rest.starts_with("akia") || rest.starts_with("asia")) && rest.len() >= 16)
+            || (rest.starts_with("aiza") && rest.len() >= 20)
+        {
+            return true;
+        }
+    }
+    false
 }
 
 const MAX_STAGE_MARKERS: usize = 256;
@@ -179,7 +223,7 @@ pub fn parse_markers_text(text: &str) -> Vec<StageMarker> {
         if trimmed.is_empty() {
             continue;
         }
-        if let Ok(m) = serde_json::from_str::<StageMarker>(trimmed) {
+        if let Ok(m) = serde_json::from_slice::<StageMarker>(trimmed.as_bytes()) {
             let label = sanitize_annotation_field(&m.name, MAX_STAGE_MARKER_CHARS);
             if !label.is_empty() {
                 out.push(StageMarker {

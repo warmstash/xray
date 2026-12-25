@@ -12,6 +12,7 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
+use serde::Deserialize;
 use xray_protocol::{
     CacheDirInfo, CargoTimingsSummary, CompilerCacheStats, GitForensics, MtimeForensics,
     PhaseBucket, ProcessSpan, StepSummary, TelemetryLevel, ToolTraces, TurboTraceSummary,
@@ -255,9 +256,10 @@ fn probe_git_depth(
 
     let deadline = (start + GIT_DEPTH_BUDGET).min(global_deadline);
     let timeout = deadline.saturating_duration_since(Instant::now());
-    let (bytes, timed_out, cap_hit) = run_git_bounded(
-        repo_root,
+    let (bytes, timed_out, cap_hit) = run_command_bounded(
+        "git",
         &["rev-list", "--count", "--max-count=1001", "HEAD"],
+        Some(repo_root),
         64,
         timeout,
     );
@@ -308,8 +310,13 @@ fn probe_mtime_uniformity(
         return (None, None, true);
     }
 
-    let (maybe_bytes, timed_out, cap_hit) =
-        run_git_bounded(repo_root, &["ls-files", "-z"], MAX_LS_FILES_BYTES, timeout);
+    let (maybe_bytes, timed_out, cap_hit) = run_command_bounded(
+        "git",
+        &["ls-files", "-z"],
+        Some(repo_root),
+        MAX_LS_FILES_BYTES,
+        timeout,
+    );
     let Some(bytes) = maybe_bytes else {
         return (None, None, timed_out || cap_hit);
     };
@@ -406,21 +413,25 @@ fn compute_max_5s_window(sorted_epochs_s: &[i64]) -> (Option<i64>, f64) {
     (Some(sorted_epochs_s[median_idx]), frac)
 }
 
-/// Runs `git -C <repo> <args...>` draining stdout on a worker thread with hard byte + time caps.
+/// Runs `program` (optionally via `-C <cwd>` for git) draining stdout on a worker thread
+/// with hard byte and wall-clock caps.
 ///
 /// Returns `(stdout_bytes, timed_out, byte_cap_hit)`.
-fn run_git_bounded(
-    repo_root: &Path,
+fn run_command_bounded(
+    program: &str,
     args: &[&str],
+    cwd: Option<&Path>,
     max_bytes: usize,
     timeout: Duration,
 ) -> (Option<Vec<u8>>, bool, bool) {
     if timeout.is_zero() {
         return (None, true, false);
     }
-    let Ok(mut child) = Command::new("git")
-        .arg("-C")
-        .arg(repo_root)
+    let mut cmd = Command::new(program);
+    if let Some(dir) = cwd {
+        cmd.arg("-C").arg(dir);
+    }
+    let Ok(mut child) = cmd
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -850,6 +861,26 @@ pub fn run_tool_traces(
     has_any.then_some(traces)
 }
 
+#[derive(Debug, Default, Deserialize)]
+struct TurboRunDoc {
+    #[serde(default)]
+    tasks: Vec<TurboTask>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct TurboTask {
+    #[serde(default)]
+    cache: Option<TurboTaskCache>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct TurboTaskCache {
+    #[serde(default)]
+    status: Option<String>,
+    #[serde(default)]
+    source: Option<String>,
+}
+
 fn parse_turbo_runs(workspace: &Path, deadline: Instant) -> Option<TurboTraceSummary> {
     let dir = workspace.join(".turbo/runs");
     if !dir.is_dir() {
@@ -879,23 +910,24 @@ fn parse_turbo_runs(workspace: &Path, deadline: Instant) -> Option<TurboTraceSum
         let Ok(bytes) = fs::read(&path) else {
             continue;
         };
-        let Ok(val) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+        let Ok(doc) = serde_json::from_slice::<TurboRunDoc>(&bytes) else {
             continue;
         };
-        let Some(tasks) = val.get("tasks").and_then(serde_json::Value::as_array) else {
+        if doc.tasks.is_empty() {
             continue;
-        };
+        }
         summary.runs_parsed += 1;
-        for t in tasks {
+        for t in doc.tasks {
             summary.total_tasks += 1;
-            let cache = t.get("cache");
-            let status = cache
-                .and_then(|c| c.get("status"))
-                .and_then(serde_json::Value::as_str)
+            let status = t
+                .cache
+                .as_ref()
+                .and_then(|c| c.status.as_deref())
                 .unwrap_or("");
-            let source = cache
-                .and_then(|c| c.get("source"))
-                .and_then(serde_json::Value::as_str)
+            let source = t
+                .cache
+                .as_ref()
+                .and_then(|c| c.source.as_deref())
                 .unwrap_or("");
             if status.eq_ignore_ascii_case("HIT") {
                 if source.eq_ignore_ascii_case("REMOTE") {
@@ -942,34 +974,9 @@ fn run_compiler_cache_stats(
     let timeout = deadline
         .saturating_duration_since(Instant::now())
         .min(Duration::from_millis(20));
-    if timeout.is_zero() {
-        return None;
-    }
-    let Ok(mut child) = Command::new(tool)
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-    else {
+    let (Some(bytes), false, false) = run_command_bounded(tool, args, None, 16_384, timeout) else {
         return None;
     };
-    let mut stdout = child.stdout.take()?;
-    let (tx, rx) = mpsc::channel();
-    thread::spawn(move || {
-        let mut out = Vec::new();
-        let _ = (&mut stdout).take(16_384).read_to_end(&mut out);
-        let _ = tx.send(out);
-    });
-    let Ok(bytes) = rx.recv_timeout(timeout) else {
-        let _ = child.kill();
-        let _ = child.wait();
-        return None;
-    };
-    let ok = child.wait().is_ok_and(|s| s.success());
-    if !ok {
-        return None;
-    }
     parse_compiler_cache_stats_text(tool, &String::from_utf8_lossy(&bytes))
 }
 

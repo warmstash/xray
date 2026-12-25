@@ -1,11 +1,11 @@
 import { execFile, execFileSync } from "node:child_process";
-import * as fs from "node:fs";
-import * as path from "node:path";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import { type ApiStepsInput, fetchJobStepsWithMeta } from "./api";
 import { uploadReportArtifact } from "./artifact";
 import { type ActionConfig, loadPostConfig, resolveOutputPaths } from "./config";
 import * as core from "./core";
-import { emitHardwareOutputs, runFallbackPost } from "./fallback";
+import { emitHardwareOutputs, runFallbackPost, setOutputs } from "./fallback";
 import {
   buildMinimalToolEnv,
   type LifecycleOverrides,
@@ -81,7 +81,7 @@ function execFileAsync(
 
 function readPlacementHints(filePath: string): PlacementHintsPayload | null {
   try {
-    return JSON.parse(fs.readFileSync(filePath, "utf8")) as PlacementHintsPayload;
+    return JSON.parse(readFileSync(filePath, "utf8")) as PlacementHintsPayload;
   } catch {
     return null;
   }
@@ -163,7 +163,7 @@ async function maybeFetchSteps(
       const rtts = Array.isArray(existing.passive_rtts) ? existing.passive_rtts : [];
       rtts.push({ target: "github_api", ttfb_ms: result.rttMs, total_ms: result.rttMs });
       existing.passive_rtts = rtts;
-      fs.writeFileSync(hintsPath, JSON.stringify(existing), { mode: 0o600 });
+      writeFileSync(hintsPath, JSON.stringify(existing), { mode: 0o600 });
     } catch {
       // Fail open on passive RTT append
     }
@@ -177,13 +177,13 @@ export async function runPost(overrides: LifecycleOverrides = {}): Promise<void>
     const config = loadPostConfig();
     const stateDir = core.getState("xray_state_dir");
     if (!stateDir) return;
-    const hintsPath = path.join(stateDir, "placement-hints.json");
+    const hintsPath = join(stateDir, "placement-hints.json");
 
     if (core.getState("xray_mode") === "fallback") {
       const apiSteps = await maybeFetchSteps(hintsPath, config, overrides);
       const files = runFallbackPost(stateDir, config, {
         apiSteps,
-        placementHints: fs.existsSync(hintsPath) ? readPlacementHints(hintsPath) : null,
+        placementHints: existsSync(hintsPath) ? readPlacementHints(hintsPath) : null,
       });
       const tasks: Array<Promise<unknown>> = [];
       if (config.artifactName && files.length > 0) {
@@ -204,7 +204,7 @@ export async function runPost(overrides: LifecycleOverrides = {}): Promise<void>
     }
 
     const xrayBin = core.getState("xray_bin");
-    if (!xrayBin || !fs.existsSync(xrayBin)) {
+    if (!xrayBin || !existsSync(xrayBin)) {
       core.info("xray: post skipped (binary unavailable)");
       return;
     }
@@ -270,11 +270,11 @@ export async function runPost(overrides: LifecycleOverrides = {}): Promise<void>
     ];
     if (config.writeHtml) reportArgs.push("--out-html", reportHtmlPath);
     if (apiSteps) {
-      const apiStepsPath = path.join(stateDir, "api-steps.json");
-      fs.writeFileSync(apiStepsPath, JSON.stringify(apiSteps), { mode: 0o600 });
+      const apiStepsPath = join(stateDir, "api-steps.json");
+      writeFileSync(apiStepsPath, JSON.stringify(apiSteps), { mode: 0o600 });
       reportArgs.push("--api-steps", apiStepsPath);
     }
-    if (fs.existsSync(hintsPath)) reportArgs.push("--placement-json", hintsPath);
+    if (existsSync(hintsPath)) reportArgs.push("--placement-json", hintsPath);
     if (config.summaryTitle) reportArgs.push("--summary-title", config.summaryTitle);
 
     const s = JSON.parse(
@@ -286,13 +286,13 @@ export async function runPost(overrides: LifecycleOverrides = {}): Promise<void>
       }).trim(),
     ) as ReportSummaryJson;
 
-    if (config.writeSummary && fs.existsSync(s.report_md_path)) {
-      core.appendSummary(fs.readFileSync(s.report_md_path, "utf8"));
+    if (config.writeSummary && existsSync(s.report_md_path)) {
+      core.appendSummary(readFileSync(s.report_md_path, "utf8"));
     }
 
     const init = readInitOutputs(stateDir);
     if (init) emitHardwareOutputs(init);
-    const outs: Array<[string, string | number | undefined | null]> = [
+    setOutputs([
       ["report-json-path", s.report_json_path],
       ["report-md-path", s.report_md_path],
       ["report-html-path", s.report_html_path],
@@ -309,10 +309,7 @@ export async function runPost(overrides: LifecycleOverrides = {}): Promise<void>
       ["runner-zone", s.runner_zone],
       ["instance-type", s.instance_type],
       ["queue-wait-ms", s.queue_wait_ms],
-    ];
-    for (const [k, v] of outs) {
-      if (v !== undefined && v !== null && v !== "") core.setOutput(k, String(v));
-    }
+    ]);
     core.info(
       `xray: avg ${s.avg_active_cores} cores, peak ${s.peak_mem_used_mib} MiB RAM, ${s.findings_count} finding(s), top=${s.top_bottleneck}`,
     );

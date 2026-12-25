@@ -14,12 +14,12 @@ use xray_protocol::{
     has_group, preset_groups, resolve_collector_groups, AnnotationEntry, ApiStepsInput,
     BottleneckBadge, CollectorGroup, CollectorMeta, DiskTransport, PlacementHintsInput,
     RunContextInput, Sample1Hz, SamplerRunOutput, StageMarker, TelemetryLevel, WorkspaceForensics,
-    XrayReport, SCHEMA_VERSION,
+    SCHEMA_VERSION,
 };
 use xray_report::{
-    build_report, diff_reports, parse_annotations_text, parse_markers_text, render_diff_markdown,
-    render_html_report, render_markdown_summary, run_tool_traces, run_workspace_forensics_ext,
-    BuildReportInput,
+    build_report, diff_report_inputs, parse_annotations_text, parse_markers_text,
+    render_diff_markdown, render_html_report_from_json, render_markdown_summary, run_tool_traces,
+    run_workspace_forensics_ext, BuildReportInput, DiffReportInput,
 };
 use xray_sampler::hardware::{ensure_private_state_dir, utc_now_ms, write_bytes_atomic_private};
 use xray_sampler::proc_parsers::format_rfc3339_utc_ms;
@@ -849,12 +849,12 @@ fn run_diff(
     format: &DiffFormat,
     out_path: Option<&Path>,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let base: XrayReport = serde_json::from_slice(&fs::read(base_path)?)?;
-    let head: XrayReport = serde_json::from_slice(&fs::read(head_path)?)?;
-    let diff = diff_reports(&base, &head);
+    let base: DiffReportInput = serde_json::from_slice(&fs::read(base_path)?)?;
+    let head: DiffReportInput = serde_json::from_slice(&fs::read(head_path)?)?;
+    let diff = diff_report_inputs(&base, &head);
     let rendered = match format {
         DiffFormat::Markdown => render_diff_markdown(&diff),
-        DiffFormat::Json => serde_json::to_string_pretty(&diff)?,
+        DiffFormat::Json => serde_json::to_string(&diff)?,
     };
     if let Some(path) = out_path {
         write_text_atomic(path, &rendered)?;
@@ -1008,10 +1008,11 @@ fn run_report(args: ReportArgs) -> Result<(), Box<dyn std::error::Error>> {
     let out_md = args
         .out_md
         .unwrap_or_else(|| args.state_dir.join("xray-summary.md"));
-    write_json_atomic(&out_json, &report)?;
+    let report_json = serde_json::to_string(&report)?;
+    write_text_atomic(&out_json, &report_json)?;
     write_text_atomic(&out_md, &markdown)?;
     let report_html_path = if let Some(ref html_path) = args.out_html {
-        let html = render_html_report(&report, args.summary_title.as_deref());
+        let html = render_html_report_from_json(&report_json, args.summary_title.as_deref());
         write_text_atomic(html_path, &html)?;
         Some(html_path.to_string_lossy().into_owned())
     } else {
@@ -1107,7 +1108,7 @@ fn load_samples_defensive(path: &Path) -> (Vec<Sample1Hz>, Vec<String>) {
         if trimmed.is_empty() {
             continue;
         }
-        match serde_json::from_str::<Sample1Hz>(trimmed) {
+        match serde_json::from_slice::<Sample1Hz>(trimmed.as_bytes()) {
             Ok(s) => samples.push(s),
             Err(_) => bad_lines += 1,
         }

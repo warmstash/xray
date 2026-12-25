@@ -1,5 +1,5 @@
-import * as crypto from "node:crypto";
-import * as fs from "node:fs";
+import { randomBytes } from "node:crypto";
+import { appendFileSync } from "node:fs";
 
 export interface InputOptions {
   required?: boolean;
@@ -11,12 +11,7 @@ function escapeData(s: string): string {
 }
 
 function escapeProperty(s: string): string {
-  return s
-    .replace(/%/g, "%25")
-    .replace(/\r/g, "%0D")
-    .replace(/\n/g, "%0A")
-    .replace(/:/g, "%3A")
-    .replace(/,/g, "%2C");
+  return escapeData(s).replace(/:/g, "%3A").replace(/,/g, "%2C");
 }
 
 function toCommandValue(input: unknown): string {
@@ -31,9 +26,9 @@ function prepareKeyValueMessage(key: string, value: unknown): string {
     throw new Error(`Invalid key name for workflow file command: "${key}"`);
   }
   const convertedValue = toCommandValue(value);
-  let delimiter = `ghadelimiter_${crypto.randomBytes(16).toString("hex")}`;
+  let delimiter = `ghadelimiter_${randomBytes(16).toString("hex")}`;
   while (convertedValue.includes(delimiter)) {
-    delimiter = `ghadelimiter_${crypto.randomBytes(16).toString("hex")}`;
+    delimiter = `ghadelimiter_${randomBytes(16).toString("hex")}`;
   }
   return `${key}<<${delimiter}\n${convertedValue}\n${delimiter}\n`;
 }
@@ -81,7 +76,7 @@ export function saveState(name: string, value: unknown): void {
   process.env[`STATE_${name}`] = strVal;
   const filePath = process.env["GITHUB_STATE"];
   if (filePath) {
-    fs.appendFileSync(filePath, prepareKeyValueMessage(name, strVal), "utf8");
+    appendFileSync(filePath, prepareKeyValueMessage(name, strVal), "utf8");
   } else {
     process.stdout.write(
       `::save-state name=${escapeProperty(name)}::${escapeData(strVal)}\n`,
@@ -93,7 +88,7 @@ export function setOutput(name: string, value: unknown): void {
   const strVal = toCommandValue(value);
   const filePath = process.env["GITHUB_OUTPUT"];
   if (filePath) {
-    fs.appendFileSync(filePath, prepareKeyValueMessage(name, strVal), "utf8");
+    appendFileSync(filePath, prepareKeyValueMessage(name, strVal), "utf8");
   } else {
     process.stdout.write(
       `::set-output name=${escapeProperty(name)}::${escapeData(strVal)}\n`,
@@ -107,14 +102,14 @@ export function appendSummary(markdown: string): void {
     return;
   }
   const suffix = markdown.endsWith("\n") ? "" : "\n";
-  fs.appendFileSync(summaryPath, `${markdown}${suffix}`, "utf8");
+  appendFileSync(summaryPath, `${markdown}${suffix}`, "utf8");
 }
 
 export function exportVariable(name: string, value: string): void {
   process.env[name] = value;
   const envFile = process.env["GITHUB_ENV"];
   if (envFile) {
-    fs.appendFileSync(envFile, prepareKeyValueMessage(name, value), "utf8");
+    appendFileSync(envFile, prepareKeyValueMessage(name, value), "utf8");
   }
 }
 
@@ -132,6 +127,6 @@ export function addPath(dir: string): void {
   }
   const pathFile = process.env["GITHUB_PATH"];
   if (pathFile) {
-    fs.appendFileSync(pathFile, `${dir}\n`, "utf8");
+    appendFileSync(pathFile, `${dir}\n`, "utf8");
   }
 }

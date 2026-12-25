@@ -5,12 +5,18 @@ use xray_protocol::XrayReport;
 /// Renders a standalone HTML timeline and stage footprint report with zero external requests.
 #[must_use]
 pub fn render_html_report(report: &XrayReport, title: Option<&str>) -> String {
+    let raw_json = serde_json::to_string(report).unwrap_or_else(|_| "{}".to_string());
+    render_html_report_from_json(&raw_json, title)
+}
+
+/// Renders a standalone HTML timeline from an already-serialized `XrayReport` JSON string.
+#[must_use]
+pub fn render_html_report_from_json(raw_json: &str, title: Option<&str>) -> String {
     let heading = title
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .unwrap_or("warmstash/xray · Job Flight Recorder");
     let esc_title = escape_html(heading);
-    let raw_json = serde_json::to_string(report).unwrap_or_else(|_| "{}".to_string());
     // Prevent script breakout and HTML comment injection inside inline `<script type="application/json">`.
     let safe_json = raw_json
         .replace('<', "\\u003c")

@@ -17,12 +17,12 @@ const commonOptions = {
   logLevel: "info",
 };
 
-const TOTAL_BUDGET_BYTES = 61_440;
+const TOTAL_BUDGET_BYTES = 56_000;
 
 const entrypoints = [
-  { entry: "src/pre.ts", outfile: "../dist/pre.js", maxBytes: 28_000 },
-  { entry: "src/main.ts", outfile: "../dist/main.js", maxBytes: 6_000 },
-  { entry: "src/post.ts", outfile: "../dist/post.js", maxBytes: 30_000 },
+  { entry: "src/pre.ts", outfile: "../dist/pre.js", maxBytes: 25_500 },
+  { entry: "src/main.ts", outfile: "../dist/main.js", maxBytes: 4_500 },
+  { entry: "src/post.ts", outfile: "../dist/post.js", maxBytes: 28_500 },
 ];
 
 async function build() {

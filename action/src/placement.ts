@@ -1,4 +1,4 @@
-import * as fs from "node:fs";
+import { readFileSync } from "node:fs";
 
 export type LocalCloudHint =
   | "aws"
@@ -48,58 +48,29 @@ function cleanToken(raw: unknown): string | undefined {
 
 function readTrimmed(filePath: string): string {
   try {
-    return fs.readFileSync(filePath, "utf8").trim().toLowerCase();
+    return readFileSync(filePath, "utf8").trim().toLowerCase();
   } catch {
     return "";
   }
 }
 
 export function detectLocalCloudHint(): LocalCloudHint | null {
-  if (process.platform !== "linux") {
-    return null;
-  }
-  const sysVendor = readTrimmed("/sys/class/dmi/id/sys_vendor");
-  const productName = readTrimmed("/sys/class/dmi/id/product_name");
-  const biosVersion = readTrimmed("/sys/class/dmi/id/bios_version");
-  const assetTag = readTrimmed("/sys/class/dmi/id/chassis_asset_tag");
-  const kernel = readTrimmed("/proc/sys/kernel/osrelease");
-  const combined = `${sysVendor} ${productName} ${biosVersion} ${assetTag} ${kernel}`;
-
-  if (
-    assetTag.includes("7783-7084-3265-9085-8269-3286-77") ||
-    combined.includes("microsoft corporation") ||
-    combined.includes("-azure")
-  ) {
-    return "azure";
-  }
-  if (
-    combined.includes("amazon ec2") ||
-    combined.includes("amazon") ||
-    combined.includes("-aws") ||
-    combined.includes("amzn")
-  ) {
-    return "aws";
-  }
-  if (
-    combined.includes("google compute engine") ||
-    combined.includes("google") ||
-    combined.includes("-gcp") ||
-    combined.includes("-gke")
-  ) {
-    return "gcp";
-  }
-  if (
-    combined.includes("oraclecloud.com") ||
-    combined.includes("oracle") ||
-    combined.includes("-oracle")
-  ) {
-    return "oci";
-  }
-  if (combined.includes("hetzner")) {
-    return "hetzner";
-  }
-  if (combined.includes("digitalocean")) {
-    return "digitalocean";
+  if (process.platform !== "linux") return null;
+  const sys = (name: string) => readTrimmed(`/sys/class/dmi/id/${name}`);
+  const assetTag = sys("chassis_asset_tag");
+  const combined = `${sys("sys_vendor")} ${sys("product_name")} ${sys("bios_version")} ${assetTag} ${readTrimmed("/proc/sys/kernel/osrelease")}`;
+  const rules: Array<[LocalCloudHint, string[]]> = [
+    ["azure", ["7783-7084-3265-9085-8269-3286-77", "microsoft corporation", "-azure"]],
+    ["aws", ["amazon ec2", "amazon", "-aws", "amzn"]],
+    ["gcp", ["google compute engine", "google", "-gcp", "-gke"]],
+    ["oci", ["oraclecloud.com", "oracle", "-oracle"]],
+    ["hetzner", ["hetzner"]],
+    ["digitalocean", ["digitalocean"]],
+  ];
+  for (const [provider, needles] of rules) {
+    if (needles.some((n) => (n.startsWith("7783") ? assetTag : combined).includes(n))) {
+      return provider;
+    }
   }
   return null;
 }
@@ -205,6 +176,24 @@ export interface ProbeCloudImdsOptions {
   fetchImpl?: typeof fetch;
 }
 
+function buildImdsHint(
+  cloud_provider: string,
+  evidenceTag: string,
+  fields: Omit<MachinePlacementHint, "cloud_provider" | "region_source" | "confidence" | "evidence">,
+): MachinePlacementHint | null {
+  if (!fields.region && !fields.availability_zone && !fields.instance_type) return null;
+  const out: MachinePlacementHint = {
+    cloud_provider,
+    region_source: "imds",
+    confidence: "high",
+    evidence: [evidenceTag],
+  };
+  for (const [k, v] of Object.entries(fields)) {
+    if (v !== undefined) (out as Record<string, unknown>)[k] = v;
+  }
+  return out;
+}
+
 /**
  * Performs at most one bounded, DMI-targeted link-local cloud placement lookup.
  * Strictly reads instance/region/zone/SKU fields only — never IAM credentials or user-data.
@@ -217,196 +206,106 @@ export async function probeCloudImds(
     opts.dmiHint === undefined
       ? detectLocalCloudHint()
       : (opts.dmiHint?.trim().toLowerCase() ?? null);
-  if (!hint) {
-    return null;
-  }
-  const fetchImpl = opts.fetchImpl ?? fetch;
-  const timeoutMs = Math.max(10, Math.min(500, opts.timeoutMs ?? 150));
-  const signal = AbortSignal.timeout(timeoutMs);
+  if (!hint) return null;
+  const f = opts.fetchImpl ?? fetch;
+  const signal = AbortSignal.timeout(Math.max(10, Math.min(500, opts.timeoutMs ?? 150)));
+  const getText = (p: string, headers?: Record<string, string>) =>
+    fetchText(f, `${IMDS_BASE}${p}`, { method: "GET", headers }, signal);
+  const getJson = <T,>(p: string, headers?: Record<string, string>) =>
+    fetchJson<T>(f, `${IMDS_BASE}${p}`, { method: "GET", headers }, signal);
 
   try {
     switch (hint) {
       case "aws": {
         const token = await fetchText(
-          fetchImpl,
+          f,
           `${IMDS_BASE}/latest/api/token`,
-          {
-            method: "PUT",
-            headers: { "X-aws-ec2-metadata-token-ttl-seconds": "30" },
-          },
+          { method: "PUT", headers: { "X-aws-ec2-metadata-token-ttl-seconds": "30" } },
           signal,
         );
         if (!token) return null;
-        const headers = { "X-aws-ec2-metadata-token": token };
-        const doc = await fetchJson<{
+        const h = { "X-aws-ec2-metadata-token": token };
+        const doc = await getJson<{
           region?: string;
           availabilityZone?: string;
           instanceType?: string;
-        }>(
-          fetchImpl,
-          `${IMDS_BASE}/latest/dynamic/instance-identity/document`,
-          { method: "GET", headers },
-          signal,
-        );
+        }>("/latest/dynamic/instance-identity/document", h);
         if (!doc) return null;
-        const region = cleanToken(doc.region);
-        const zone = cleanToken(doc.availabilityZone);
-        const instanceType = cleanToken(doc.instanceType);
         const [zoneIdRaw, lifeRaw] = await Promise.all([
-          fetchText(
-            fetchImpl,
-            `${IMDS_BASE}/latest/meta-data/placement/availability-zone-id`,
-            { method: "GET", headers },
-            signal,
-          ).catch(() => null),
-          fetchText(
-            fetchImpl,
-            `${IMDS_BASE}/latest/meta-data/instance-life-cycle`,
-            { method: "GET", headers },
-            signal,
-          ).catch(() => null),
+          getText("/latest/meta-data/placement/availability-zone-id", h).catch(() => null),
+          getText("/latest/meta-data/instance-life-cycle", h).catch(() => null),
         ]);
-        const availabilityZoneId = cleanToken(zoneIdRaw);
-        const capacityType = normalizeCapacity(lifeRaw);
-        if (!region && !zone && !instanceType) return null;
-        return {
-          cloud_provider: "aws",
-          region,
-          availability_zone: zone,
-          availability_zone_id: availabilityZoneId,
-          instance_type: instanceType,
-          capacity_type: capacityType,
-          region_source: "imds",
-          confidence: "high",
-          evidence: ["imds:aws-instance-identity"],
-        };
+        return buildImdsHint("aws", "imds:aws-instance-identity", {
+          region: cleanToken(doc.region),
+          availability_zone: cleanToken(doc.availabilityZone),
+          availability_zone_id: cleanToken(zoneIdRaw),
+          instance_type: cleanToken(doc.instanceType),
+          capacity_type: normalizeCapacity(lifeRaw),
+        });
       }
       case "azure": {
-        const doc = await fetchJson<{
+        const doc = await getJson<{
           location?: string;
           zone?: string;
           vmSize?: string;
           priority?: string;
-        }>(
-          fetchImpl,
-          `${IMDS_BASE}/metadata/instance/compute?api-version=2021-02-01`,
-          { method: "GET", headers: { Metadata: "true" } },
-          signal,
-        );
-        if (!doc) return null;
-        const region = cleanToken(doc.location)?.toLowerCase();
-        const zone = cleanToken(doc.zone);
-        const instanceType = cleanToken(doc.vmSize);
-        const capacityType = normalizeCapacity(doc.priority);
-        if (!region && !zone && !instanceType) return null;
-        return {
-          cloud_provider: "azure",
-          region,
-          availability_zone: zone,
-          instance_type: instanceType,
-          capacity_type: capacityType,
-          region_source: "imds",
-          confidence: "high",
-          evidence: ["imds:azure-compute"],
-        };
+        }>("/metadata/instance/compute?api-version=2021-02-01", { Metadata: "true" });
+        return doc
+          ? buildImdsHint("azure", "imds:azure-compute", {
+              region: cleanToken(doc.location)?.toLowerCase(),
+              availability_zone: cleanToken(doc.zone),
+              instance_type: cleanToken(doc.vmSize),
+              capacity_type: normalizeCapacity(doc.priority),
+            })
+          : null;
       }
       case "gcp": {
-        const doc = await fetchJson<{
+        const doc = await getJson<{
           zone?: string;
           machineType?: string;
           scheduling?: { provisioningModel?: string; preemptible?: string };
-        }>(
-          fetchImpl,
-          `${IMDS_BASE}/computeMetadata/v1/instance/?recursive=true`,
-          { method: "GET", headers: { "Metadata-Flavor": "Google" } },
-          signal,
-        );
+        }>("/computeMetadata/v1/instance/?recursive=true", { "Metadata-Flavor": "Google" });
         if (!doc) return null;
         const zone = stripGcpZone(doc.zone);
-        const region = regionFromZone(zone);
-        const instanceType = stripGcpZone(doc.machineType);
-        const capacityType =
-          normalizeCapacity(doc.scheduling?.provisioningModel) ??
-          (doc.scheduling?.preemptible?.toLowerCase() === "true"
-            ? "spot"
-            : undefined);
-        if (!zone && !region && !instanceType) return null;
-        return {
-          cloud_provider: "gcp",
-          region,
+        return buildImdsHint("gcp", "imds:gcp-instance", {
+          region: regionFromZone(zone),
           availability_zone: zone,
-          instance_type: instanceType,
-          capacity_type: capacityType,
-          region_source: "imds",
-          confidence: "high",
-          evidence: ["imds:gcp-instance"],
-        };
+          instance_type: stripGcpZone(doc.machineType),
+          capacity_type:
+            normalizeCapacity(doc.scheduling?.provisioningModel) ??
+            (doc.scheduling?.preemptible?.toLowerCase() === "true" ? "spot" : undefined),
+        });
       }
       case "oci": {
-        const doc = await fetchJson<{
+        const doc = await getJson<{
           region?: string;
           canonicalRegionName?: string;
           availabilityDomain?: string;
           shape?: string;
-        }>(
-          fetchImpl,
-          `${IMDS_BASE}/opc/v2/instance/`,
-          { method: "GET", headers: { Authorization: "Bearer Oracle" } },
-          signal,
-        );
+        }>("/opc/v2/instance/", { Authorization: "Bearer Oracle" });
         if (!doc) return null;
-        const region = cleanToken(doc.canonicalRegionName ?? doc.region);
-        const rawAd = typeof doc.availabilityDomain === "string"
-          ? doc.availabilityDomain.split(":").pop()
-          : undefined;
-        const zone = cleanToken(rawAd);
-        const instanceType = cleanToken(doc.shape);
-        if (!region && !zone && !instanceType) return null;
-        return {
-          cloud_provider: "oci",
-          region,
-          availability_zone: zone,
-          instance_type: instanceType,
-          region_source: "imds",
-          confidence: "high",
-          evidence: ["imds:oci-instance"],
-        };
+        return buildImdsHint("oci", "imds:oci-instance", {
+          region: cleanToken(doc.canonicalRegionName ?? doc.region),
+          availability_zone: cleanToken(
+            typeof doc.availabilityDomain === "string"
+              ? doc.availabilityDomain.split(":").pop()
+              : undefined,
+          ),
+          instance_type: cleanToken(doc.shape),
+        });
       }
       case "hetzner": {
-        const rawZone = await fetchText(
-          fetchImpl,
-          `${IMDS_BASE}/hetzner/v1/metadata/availability-zone`,
-          { method: "GET" },
-          signal,
-        );
-        const zone = cleanToken(rawZone);
-        if (!zone) return null;
-        const region = regionFromZone(zone) ?? cleanToken(zone.split("-")[0]);
-        return {
-          cloud_provider: "hetzner",
-          region,
-          availability_zone: zone,
-          region_source: "imds",
-          confidence: "high",
-          evidence: ["imds:hetzner-az"],
-        };
+        const zone = cleanToken(await getText("/hetzner/v1/metadata/availability-zone"));
+        return zone
+          ? buildImdsHint("hetzner", "imds:hetzner-az", {
+              region: regionFromZone(zone) ?? cleanToken(zone.split("-")[0]),
+              availability_zone: zone,
+            })
+          : null;
       }
       case "digitalocean": {
-        const rawRegion = await fetchText(
-          fetchImpl,
-          `${IMDS_BASE}/metadata/v1/region`,
-          { method: "GET" },
-          signal,
-        );
-        const region = cleanToken(rawRegion)?.toLowerCase();
-        if (!region) return null;
-        return {
-          cloud_provider: "digitalocean",
-          region,
-          region_source: "imds",
-          confidence: "high",
-          evidence: ["imds:do-region"],
-        };
+        const region = cleanToken(await getText("/metadata/v1/region"))?.toLowerCase();
+        return region ? buildImdsHint("digitalocean", "imds:do-region", { region }) : null;
       }
       default:
         return null;

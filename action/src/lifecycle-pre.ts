@@ -1,6 +1,6 @@
 import { execFileSync, spawn } from "node:child_process";
-import * as fs from "node:fs";
-import * as path from "node:path";
+import { mkdirSync, writeFileSync } from "node:fs";
+import { basename, dirname, join, resolve, sep } from "node:path";
 import {
   detectLinuxTarget,
   ensureScopedTempDir,
@@ -36,8 +36,8 @@ function writePlacementHints(
   ) {
     return;
   }
-  const outPath = path.join(stateDir, "placement-hints.json");
-  fs.writeFileSync(outPath, JSON.stringify(payload), {
+  const outPath = join(stateDir, "placement-hints.json");
+  writeFileSync(outPath, JSON.stringify(payload), {
     encoding: "utf8",
     mode: 0o600,
   });
@@ -77,7 +77,7 @@ export async function runPre(overrides: LifecycleOverrides = {}): Promise<void> 
       return;
     }
 
-    fs.mkdirSync(stateDir, { recursive: true });
+    mkdirSync(stateDir, { recursive: true });
     const [located, imds] = await Promise.all([
       locateOrInstallXrayWithMeta({
         explicitPath: config.xrayPath || undefined,
@@ -153,23 +153,23 @@ export async function runPre(overrides: LifecycleOverrides = {}): Promise<void> 
 
     core.exportVariable(
       "XRAY_MARKER_FILE",
-      path.join(stateDir, "markers.jsonl"),
+      join(stateDir, "markers.jsonl"),
     );
     core.exportVariable(
       "XRAY_ANNOTATIONS_FILE",
-      path.join(stateDir, "annotations.jsonl"),
+      join(stateDir, "annotations.jsonl"),
     );
     core.exportVariable("WARMSTASH_XRAY_BIN", xrayBin);
     // Only add the private managed xray tool-cache directory to PATH (never workspace target/*).
-    const managedCacheRoot = path.resolve(
+    const managedCacheRoot = resolve(
       overrides.toolCacheDir?.trim() ||
         process.env["RUNNER_TOOL_CACHE"]?.trim() ||
         ensureScopedTempDir("warmstash-xray-cache"),
     );
-    const binDir = path.resolve(path.dirname(xrayBin));
+    const binDir = resolve(dirname(xrayBin));
     if (
-      path.basename(xrayBin) === "xray" &&
-      binDir.startsWith(`${managedCacheRoot}${path.sep}`)
+      basename(xrayBin) === "xray" &&
+      binDir.startsWith(`${managedCacheRoot}${sep}`)
     ) {
       core.addPath(binDir);
     }

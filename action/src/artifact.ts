@@ -1,7 +1,7 @@
-import * as crypto from "node:crypto";
-import * as fs from "node:fs";
-import * as path from "node:path";
-import * as zlib from "node:zlib";
+import { createHash } from "node:crypto";
+import { existsSync, readFileSync } from "node:fs";
+import { basename } from "node:path";
+import { crc32 as zlibCrc32, deflateRawSync } from "node:zlib";
 import { assertHttpsUrl } from "./config";
 import * as core from "./core";
 
@@ -29,25 +29,8 @@ export interface UploadArtifactResult {
   fileCount: number;
 }
 
-const CRC32_TABLE = (() => {
-  const table = new Uint32Array(256);
-  for (let i = 0; i < 256; i++) {
-    let c = i;
-    for (let j = 0; j < 8; j++) {
-      c = (c & 1) !== 0 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
-    }
-    table[i] = c >>> 0;
-  }
-  return table;
-})();
-
 export function crc32(buf: Buffer): number {
-  let crc = 0xffffffff;
-  for (let i = 0; i < buf.length; i++) {
-    const b = buf[i] ?? 0;
-    crc = (CRC32_TABLE[(crc ^ b) & 0xff] ?? 0) ^ (crc >>> 8);
-  }
-  return (crc ^ 0xffffffff) >>> 0;
+  return zlibCrc32(buf) >>> 0;
 }
 
 /** Builds a standard DEFLATE-compressed PKZIP archive in memory (zero runtime dependencies). */
@@ -63,45 +46,42 @@ export function buildZipBuffer(entries: ZipEntryInput[]): Buffer {
   const deflateMethod = 8;
   const versionNeeded = 20;
   const unixFileAttrs = (0o100644 << 16) >>> 0;
+  const u16 = (b: Buffer, v: number, o: number) => b.writeUInt16LE(v, o);
+  const u32 = (b: Buffer, v: number, o: number) => b.writeUInt32LE(v, o);
 
   for (const entry of entries) {
     const nameBuf = Buffer.from(entry.name.replace(/\\/g, "/"), "utf8");
     const checksum = crc32(entry.data);
-    const compressed = zlib.deflateRawSync(entry.data, { level: 1 });
+    const compressed = deflateRawSync(entry.data, { level: 1 });
 
     const localHeader = Buffer.alloc(30);
-    localHeader.writeUInt32LE(0x04034b50, 0);
-    localHeader.writeUInt16LE(versionNeeded, 4);
-    localHeader.writeUInt16LE(utf8Flag, 6);
-    localHeader.writeUInt16LE(deflateMethod, 8);
-    localHeader.writeUInt16LE(dosTime, 10);
-    localHeader.writeUInt16LE(dosDate, 12);
-    localHeader.writeUInt32LE(checksum, 14);
-    localHeader.writeUInt32LE(compressed.length, 18);
-    localHeader.writeUInt32LE(entry.data.length, 22);
-    localHeader.writeUInt16LE(nameBuf.length, 26);
-    localHeader.writeUInt16LE(0, 28);
+    u32(localHeader, 0x04034b50, 0);
+    u16(localHeader, versionNeeded, 4);
+    u16(localHeader, utf8Flag, 6);
+    u16(localHeader, deflateMethod, 8);
+    u16(localHeader, dosTime, 10);
+    u16(localHeader, dosDate, 12);
+    u32(localHeader, checksum, 14);
+    u32(localHeader, compressed.length, 18);
+    u32(localHeader, entry.data.length, 22);
+    u16(localHeader, nameBuf.length, 26);
 
     localParts.push(localHeader, nameBuf, compressed);
 
     const centralHeader = Buffer.alloc(46);
-    centralHeader.writeUInt32LE(0x02014b50, 0);
-    centralHeader.writeUInt16LE((3 << 8) | versionNeeded, 4);
-    centralHeader.writeUInt16LE(versionNeeded, 6);
-    centralHeader.writeUInt16LE(utf8Flag, 8);
-    centralHeader.writeUInt16LE(deflateMethod, 10);
-    centralHeader.writeUInt16LE(dosTime, 12);
-    centralHeader.writeUInt16LE(dosDate, 14);
-    centralHeader.writeUInt32LE(checksum, 16);
-    centralHeader.writeUInt32LE(compressed.length, 20);
-    centralHeader.writeUInt32LE(entry.data.length, 24);
-    centralHeader.writeUInt16LE(nameBuf.length, 28);
-    centralHeader.writeUInt16LE(0, 30);
-    centralHeader.writeUInt16LE(0, 32);
-    centralHeader.writeUInt16LE(0, 34);
-    centralHeader.writeUInt16LE(0, 36);
-    centralHeader.writeUInt32LE(unixFileAttrs, 38);
-    centralHeader.writeUInt32LE(offset, 42);
+    u32(centralHeader, 0x02014b50, 0);
+    u16(centralHeader, (3 << 8) | versionNeeded, 4);
+    u16(centralHeader, versionNeeded, 6);
+    u16(centralHeader, utf8Flag, 8);
+    u16(centralHeader, deflateMethod, 10);
+    u16(centralHeader, dosTime, 12);
+    u16(centralHeader, dosDate, 14);
+    u32(centralHeader, checksum, 16);
+    u32(centralHeader, compressed.length, 20);
+    u32(centralHeader, entry.data.length, 24);
+    u16(centralHeader, nameBuf.length, 28);
+    u32(centralHeader, unixFileAttrs, 38);
+    u32(centralHeader, offset, 42);
 
     centralParts.push(centralHeader, nameBuf);
     offset += localHeader.length + nameBuf.length + compressed.length;
@@ -109,14 +89,11 @@ export function buildZipBuffer(entries: ZipEntryInput[]): Buffer {
 
   const centralBuf = Buffer.concat(centralParts);
   const eocd = Buffer.alloc(22);
-  eocd.writeUInt32LE(0x06054b50, 0);
-  eocd.writeUInt16LE(0, 4);
-  eocd.writeUInt16LE(0, 6);
-  eocd.writeUInt16LE(entries.length, 8);
-  eocd.writeUInt16LE(entries.length, 10);
-  eocd.writeUInt32LE(centralBuf.length, 12);
-  eocd.writeUInt32LE(offset, 16);
-  eocd.writeUInt16LE(0, 20);
+  u32(eocd, 0x06054b50, 0);
+  u16(eocd, entries.length, 8);
+  u16(eocd, entries.length, 10);
+  u32(eocd, centralBuf.length, 12);
+  u32(eocd, offset, 16);
 
   return Buffer.concat([...localParts, centralBuf, eocd]);
 }
@@ -225,10 +202,10 @@ export async function uploadReportArtifact(
   const name = validateArtifactName(opts.artifactName);
   const entries: ZipEntryInput[] = [];
   for (const filePath of opts.filePaths) {
-    if (filePath && fs.existsSync(filePath)) {
+    if (filePath && existsSync(filePath)) {
       entries.push({
-        name: path.basename(filePath),
-        data: fs.readFileSync(filePath),
+        name: basename(filePath),
+        data: readFileSync(filePath),
       });
     }
   }
@@ -240,16 +217,42 @@ export async function uploadReportArtifact(
   const origin = assertHttpsUrl(resultsUrl, "ACTIONS_RESULTS_URL").origin;
   const backendIds = extractBackendIds(runtimeToken);
   const zipBuf = buildZipBuffer(entries);
-  const sha256 = crypto.createHash("sha256").update(zipBuf).digest("hex");
+  const sha256 = createHash("sha256").update(zipBuf).digest("hex");
   const fetchImpl = opts.fetchImpl ?? fetch;
   const timeoutMs = opts.timeoutMs ?? 30_000;
   const maxAttempts = opts.maxAttempts ?? 3;
   const retryBaseDelayMs = opts.retryBaseDelayMs ?? 1_000;
 
-  const createBody: Record<string, unknown> = {
+  const twirpPost = async <T>(method: string, body: Record<string, unknown>): Promise<T> => {
+    const res = await fetchWithRetry(
+      fetchImpl,
+      `${origin}/twirp/github.actions.results.api.v1.ArtifactService/${method}`,
+      {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${runtimeToken}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify(body),
+      },
+      timeoutMs,
+      maxAttempts,
+      retryBaseDelayMs,
+    );
+    if (!res.ok) {
+      const errText = await res.text().catch(() => "");
+      throw new Error(`${method} failed (${res.status}): ${errText.slice(0, 200)}`);
+    }
+    return (await res.json()) as T;
+  };
+
+  const baseBody = {
     workflow_run_backend_id: backendIds.workflowRunBackendId,
     workflow_job_run_backend_id: backendIds.workflowJobRunBackendId,
     name,
+  };
+  const createBody: Record<string, unknown> = {
+    ...baseBody,
     version: 4,
     mime_type: "application/zip",
   };
@@ -259,30 +262,11 @@ export async function uploadReportArtifact(
     ).toISOString();
   }
 
-  const createRes = await fetchWithRetry(
-    fetchImpl,
-    `${origin}/twirp/github.actions.results.api.v1.ArtifactService/CreateArtifact`,
-    {
-      method: "POST",
-      headers: {
-        Authorization: `Bearer ${runtimeToken}`,
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify(createBody),
-    },
-    timeoutMs,
-    maxAttempts,
-    retryBaseDelayMs,
-  );
-  if (!createRes.ok) {
-    const errText = await createRes.text().catch(() => "");
-    throw new Error(`CreateArtifact failed (${createRes.status}): ${errText.slice(0, 200)}`);
-  }
-  const createJson = (await createRes.json()) as {
+  const createJson = await twirpPost<{
     ok?: boolean;
     signed_upload_url?: string;
     signedUploadUrl?: string;
-  };
+  }>("CreateArtifact", createBody);
   const signedUploadUrl = createJson.signed_upload_url ?? createJson.signedUploadUrl ?? "";
   if (!createJson.ok || !signedUploadUrl) {
     throw new Error("CreateArtifact response missing ok or signed_upload_url");
@@ -310,36 +294,15 @@ export async function uploadReportArtifact(
     throw new Error(`Artifact blob PUT failed (${uploadRes.status})`);
   }
 
-  const finalizeRes = await fetchWithRetry(
-    fetchImpl,
-    `${origin}/twirp/github.actions.results.api.v1.ArtifactService/FinalizeArtifact`,
-    {
-      method: "POST",
-      headers: {
-        Authorization: `Bearer ${runtimeToken}`,
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify({
-        workflow_run_backend_id: backendIds.workflowRunBackendId,
-        workflow_job_run_backend_id: backendIds.workflowJobRunBackendId,
-        name,
-        size: String(zipBuf.length),
-        hash: `sha256:${sha256}`,
-      }),
-    },
-    timeoutMs,
-    maxAttempts,
-    retryBaseDelayMs,
-  );
-  if (!finalizeRes.ok) {
-    const errText = await finalizeRes.text().catch(() => "");
-    throw new Error(`FinalizeArtifact failed (${finalizeRes.status}): ${errText.slice(0, 200)}`);
-  }
-  const finalizeJson = (await finalizeRes.json()) as {
+  const finalizeJson = await twirpPost<{
     ok?: boolean;
     artifact_id?: string | number;
     artifactId?: string | number;
-  };
+  }>("FinalizeArtifact", {
+    ...baseBody,
+    size: String(zipBuf.length),
+    hash: `sha256:${sha256}`,
+  });
   const rawId = finalizeJson.artifact_id ?? finalizeJson.artifactId;
   if (!finalizeJson.ok || rawId === undefined || rawId === null) {
     throw new Error("FinalizeArtifact response missing ok or artifact_id");

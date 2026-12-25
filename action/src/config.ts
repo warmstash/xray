@@ -1,6 +1,6 @@
-import * as fs from "node:fs";
-import * as os from "node:os";
-import * as path from "node:path";
+import { chmodSync, lstatSync, mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { isAbsolute, join, relative, resolve } from "node:path";
 import * as core from "./core";
 import {
   type CollectorGroup,
@@ -126,12 +126,12 @@ export function loadPostConfig(): ActionConfig {
 }
 
 export function resolveStateDir(env: NodeJS.ProcessEnv = process.env): string {
-  const dir = fs.mkdtempSync(
-    path.join(env["RUNNER_TEMP"]?.trim() || os.tmpdir(), "warmstash-xray-"),
+  const dir = mkdtempSync(
+    join(env["RUNNER_TEMP"]?.trim() || tmpdir(), "warmstash-xray-"),
   );
   if (process.platform !== "win32") {
     try {
-      fs.chmodSync(dir, 0o700);
+      chmodSync(dir, 0o700);
     } catch {
       // Best-effort tightening
     }
@@ -146,8 +146,8 @@ export interface OutputPaths {
 }
 
 function isWithinDir(candidate: string, root: string): boolean {
-  const rel = path.relative(root, candidate);
-  return !rel || (!rel.startsWith("..") && !path.isAbsolute(rel));
+  const rel = relative(root, candidate);
+  return !rel || (!rel.startsWith("..") && !isAbsolute(rel));
 }
 
 export function resolveOutputPaths(
@@ -156,20 +156,20 @@ export function resolveOutputPaths(
 ): OutputPaths {
   const trimmed = reportPathInput.trim();
   const base = (dir: string): OutputPaths => ({
-    reportJsonPath: path.join(dir, "xray-report.json"),
-    reportMdPath: path.join(dir, "xray-summary.md"),
-    reportHtmlPath: path.join(dir, "xray-report.html"),
+    reportJsonPath: join(dir, "xray-report.json"),
+    reportMdPath: join(dir, "xray-summary.md"),
+    reportHtmlPath: join(dir, "xray-report.html"),
   });
   if (!trimmed) return base(stateDir);
-  const resolved = path.resolve(trimmed);
+  const resolved = resolve(trimmed);
   const allowedRoots = [
     stateDir,
     process.env["GITHUB_WORKSPACE"] || "",
     process.env["RUNNER_TEMP"] || "",
-    os.tmpdir(),
+    tmpdir(),
   ]
     .filter(Boolean)
-    .map((r) => path.resolve(r));
+    .map((r) => resolve(r));
   if (!allowedRoots.some((root) => isWithinDir(resolved, root))) {
     throw new Error(
       `report-path "${reportPathInput}" escapes allowed workspace/temp directories`,
@@ -177,7 +177,7 @@ export function resolveOutputPaths(
   }
   let isDir = trimmed.endsWith("/") || trimmed.endsWith("\\");
   try {
-    const lst = fs.lstatSync(resolved);
+    const lst = lstatSync(resolved);
     if (lst.isSymbolicLink()) {
       throw new Error(`report-path "${reportPathInput}" must not be a symlink`);
     }

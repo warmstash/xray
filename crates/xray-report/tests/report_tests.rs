@@ -1645,10 +1645,30 @@ fn markdown_truncation_respects_utf8_boundaries_and_redacts_markers() {
     assert!(md.contains("Report truncated"));
     assert!(!md.contains("<script>"));
 
-    let markers = parse_markers_text("1000\tbuild ghp_1234567890abcdef\n");
-    assert_eq!(markers.len(), 1);
+    let markers = parse_markers_text(concat!(
+        "1000\tbuild ghp_1234567890abcdef\n",
+        "2000\tmem-and-disk-alloc\n",
+        "3000\tdisk-cleanup\n",
+        "4000\ttask-runner deploy-to-asia\n",
+        "5000\tcall sk-proj-1234567890abcdef\n",
+        "6000\tOPENAI_KEY=sk-1234567890abcdef\n",
+        "7000\thttps://ghp_SECRET1234@github.com/org/repo\n",
+        "8000\tAuthorization: Bearer tok12345\n",
+        "9000\tslack xoxb-1234567890-secret\n",
+        "10000\tjwt eyJhbGciOiJIUzI1NiJ9.payload.sig\n",
+    ));
+    assert_eq!(markers.len(), 10);
     assert!(!markers[0].name.contains("ghp_"));
     assert!(markers[0].name.contains("[REDACTED]"));
+    assert_eq!(markers[1].name, "mem-and-disk-alloc");
+    assert_eq!(markers[2].name, "disk-cleanup");
+    assert_eq!(markers[3].name, "task-runner deploy-to-asia");
+    assert_eq!(markers[4].name, "call [REDACTED]");
+    assert_eq!(markers[5].name, "[REDACTED]");
+    assert_eq!(markers[6].name, "[REDACTED]");
+    assert_eq!(markers[7].name, "Authorization: Bearer [REDACTED]");
+    assert_eq!(markers[8].name, "slack [REDACTED]");
+    assert_eq!(markers[9].name, "jwt [REDACTED]");
 }
 
 #[test]

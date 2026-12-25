@@ -74,9 +74,209 @@ pub struct StepDiff {
     pub head_disk_space_delta_mib: Option<i64>,
 }
 
+/// Minimal subset of `XrayReport` deserialized by `xray diff`.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct DiffReportInput {
+    #[serde(default)]
+    pub run_context: DiffRunContext,
+    #[serde(default)]
+    pub hardware: DiffHardware,
+    #[serde(default)]
+    pub placement: Option<DiffPlacement>,
+    #[serde(default)]
+    pub collector_meta: DiffCollectorMeta,
+    #[serde(default)]
+    pub storage: DiffStorage,
+    #[serde(default)]
+    pub samples: Vec<DiffSample>,
+    #[serde(default)]
+    pub steps: Vec<DiffStep>,
+    #[serde(default)]
+    pub findings: Vec<DiffFinding>,
+}
+
+/// Run context fields used by `diff_report_inputs`.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct DiffRunContext {
+    #[serde(default)]
+    pub job_duration_ms: u64,
+    #[serde(default)]
+    pub runner_provider: Option<String>,
+}
+
+/// Hardware fields used by `diff_report_inputs`.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct DiffHardware {
+    #[serde(default)]
+    pub cpu_model: String,
+    #[serde(default)]
+    pub cpu_sku_key: Option<String>,
+    #[serde(default)]
+    pub cpu_reference_index: Option<f64>,
+    #[serde(default)]
+    pub region_hint: Option<String>,
+}
+
+/// Placement fields used by `diff_report_inputs`.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct DiffPlacement {
+    #[serde(default)]
+    pub cloud_provider: Option<String>,
+    #[serde(default)]
+    pub region: Option<String>,
+}
+
+const fn default_sample_interval_ms() -> u64 {
+    1000
+}
+
+/// Collector metadata fields used by `diff_report_inputs`.
+#[derive(Debug, Clone, Deserialize)]
+pub struct DiffCollectorMeta {
+    #[serde(default = "default_sample_interval_ms")]
+    pub sample_interval_ms: u64,
+}
+
+impl Default for DiffCollectorMeta {
+    fn default() -> Self {
+        Self {
+            sample_interval_ms: default_sample_interval_ms(),
+        }
+    }
+}
+
+/// Storage fields used by `diff_report_inputs`.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct DiffStorage {
+    #[serde(default)]
+    pub mounts: Vec<DiffMount>,
+}
+
+/// Mount fields used by `diff_report_inputs`.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct DiffMount {
+    #[serde(default)]
+    pub path: String,
+    #[serde(default)]
+    pub min_avail_mib: u64,
+}
+
+/// Sample fields used by `diff_report_inputs`.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct DiffSample {
+    #[serde(default)]
+    pub active_cores: f64,
+    #[serde(default)]
+    pub mem_used_mib: u64,
+    #[serde(default)]
+    pub disk_write_kib_s: u64,
+    #[serde(default)]
+    pub net_rx_kib_s: u64,
+    #[serde(default)]
+    pub net_tx_kib_s: u64,
+}
+
+/// Step fields used by `diff_report_inputs`.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct DiffStep {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub duration_ms: u64,
+    #[serde(default)]
+    pub cpu_core_seconds: f64,
+    #[serde(default)]
+    pub peak_mem_used_mib: u64,
+    #[serde(default)]
+    pub disk_space_delta_mib: i64,
+    #[serde(default)]
+    pub skipped: bool,
+}
+
+/// Finding fields used by `diff_report_inputs`.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct DiffFinding {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub title: String,
+}
+
+impl From<&XrayReport> for DiffReportInput {
+    fn from(r: &XrayReport) -> Self {
+        Self {
+            run_context: DiffRunContext {
+                job_duration_ms: r.run_context.job_duration_ms,
+                runner_provider: r.run_context.runner_provider.clone(),
+            },
+            hardware: DiffHardware {
+                cpu_model: r.hardware.cpu_model.clone(),
+                cpu_sku_key: r.hardware.cpu_sku_key.clone(),
+                cpu_reference_index: r.hardware.cpu_reference_index,
+                region_hint: r.hardware.region_hint.clone(),
+            },
+            placement: r.placement.as_ref().map(|p| DiffPlacement {
+                cloud_provider: p.cloud_provider.clone(),
+                region: p.region.clone(),
+            }),
+            collector_meta: DiffCollectorMeta {
+                sample_interval_ms: r.collector_meta.sample_interval_ms,
+            },
+            storage: DiffStorage {
+                mounts: r
+                    .storage
+                    .mounts
+                    .iter()
+                    .map(|m| DiffMount {
+                        path: m.path.clone(),
+                        min_avail_mib: m.min_avail_mib,
+                    })
+                    .collect(),
+            },
+            samples: r
+                .samples
+                .iter()
+                .map(|s| DiffSample {
+                    active_cores: s.active_cores,
+                    mem_used_mib: s.mem_used_mib,
+                    disk_write_kib_s: s.disk_write_kib_s,
+                    net_rx_kib_s: s.net_rx_kib_s,
+                    net_tx_kib_s: s.net_tx_kib_s,
+                })
+                .collect(),
+            steps: r
+                .steps
+                .iter()
+                .map(|s| DiffStep {
+                    name: s.name.clone(),
+                    duration_ms: s.duration_ms,
+                    cpu_core_seconds: s.cpu_core_seconds,
+                    peak_mem_used_mib: s.peak_mem_used_mib,
+                    disk_space_delta_mib: s.disk_space_delta_mib,
+                    skipped: s.skipped,
+                })
+                .collect(),
+            findings: r
+                .findings
+                .iter()
+                .map(|f| DiffFinding {
+                    id: f.id.clone(),
+                    title: f.title.clone(),
+                })
+                .collect(),
+        }
+    }
+}
+
 /// Computes a structured, SKU-aware diff comparing `head` against `base`.
 #[must_use]
 pub fn diff_reports(base: &XrayReport, head: &XrayReport) -> ReportDiff {
+    diff_report_inputs(&base.into(), &head.into())
+}
+
+/// Computes a structured, SKU-aware diff from lean `DiffReportInput` payloads.
+#[must_use]
+pub fn diff_report_inputs(base: &DiffReportInput, head: &DiffReportInput) -> ReportDiff {
     let base_wall = base.run_context.job_duration_ms;
     let head_wall = head.run_context.job_duration_ms;
     let wall_delta_ms = head_wall as i64 - base_wall as i64;
@@ -202,59 +402,17 @@ pub fn diff_reports(base: &XrayReport, head: &XrayReport) -> ReportDiff {
     }
 }
 
+use crate::markdown::escape_table_cell;
+
 /// Renders a `ReportDiff` as clean GitHub-flavored Markdown.
 #[must_use]
-fn sanitize_md_plain(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
-    let mut chars = raw.chars().peekable();
-    while let Some(c) = chars.next() {
-        if c == '\x1b' {
-            if chars.peek() == Some(&'[') {
-                let _ = chars.next();
-                for esc in chars.by_ref() {
-                    if esc.is_ascii_alphabetic() {
-                        break;
-                    }
-                }
-            } else if chars.peek() == Some(&']') {
-                let _ = chars.next();
-                while let Some(esc) = chars.next() {
-                    if esc == '\x07' {
-                        break;
-                    }
-                    if esc == '\x1b' && chars.peek() == Some(&'\\') {
-                        let _ = chars.next();
-                        break;
-                    }
-                }
-            }
-            continue;
-        }
-        if c == '\r' || c == '\n' || c == '\t' {
-            out.push(' ');
-            continue;
-        }
-        if (c as u32) < 0x20 || c == '\x7f' {
-            continue;
-        }
-        out.push(c);
-    }
-    out.split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .replace('|', "\\|")
-        .replace('`', "'")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-}
-
 pub fn render_diff_markdown(diff: &ReportDiff) -> String {
     let mut out = String::with_capacity(2048);
     let _ = writeln!(out, "## warmstash/xray · Run Comparison\n");
 
     if diff.provider_mismatch {
-        let bp = sanitize_md_plain(diff.base_runner_provider.as_deref().unwrap_or("unknown"));
-        let hp = sanitize_md_plain(diff.head_runner_provider.as_deref().unwrap_or("unknown"));
+        let bp = escape_table_cell(diff.base_runner_provider.as_deref().unwrap_or("unknown"));
+        let hp = escape_table_cell(diff.head_runner_provider.as_deref().unwrap_or("unknown"));
         let _ = writeln!(
             out,
             "> [!WARNING]\n> **Runner provider mismatch** — base ran on `{bp}`, head ran on `{hp}`.\n"
@@ -262,8 +420,8 @@ pub fn render_diff_markdown(diff: &ReportDiff) -> String {
     }
 
     if diff.region_mismatch {
-        let br = sanitize_md_plain(diff.base_region.as_deref().unwrap_or("unknown"));
-        let hr = sanitize_md_plain(diff.head_region.as_deref().unwrap_or("unknown"));
+        let br = escape_table_cell(diff.base_region.as_deref().unwrap_or("unknown"));
+        let hr = escape_table_cell(diff.head_region.as_deref().unwrap_or("unknown"));
         let _ = writeln!(
             out,
             "> [!WARNING]\n> **Runner region mismatch** — base ran in `{br}`, head ran in `{hr}`.\n"
@@ -272,9 +430,9 @@ pub fn render_diff_markdown(diff: &ReportDiff) -> String {
 
     if diff.sku_mismatch {
         let b_label =
-            sanitize_md_plain(diff.base_sku_key.as_deref().unwrap_or(&diff.base_cpu_model));
+            escape_table_cell(diff.base_sku_key.as_deref().unwrap_or(&diff.base_cpu_model));
         let h_label =
-            sanitize_md_plain(diff.head_sku_key.as_deref().unwrap_or(&diff.head_cpu_model));
+            escape_table_cell(diff.head_sku_key.as_deref().unwrap_or(&diff.head_cpu_model));
         let norm_note = match (diff.normalization_ratio, diff.normalized_wall_delta_ms) {
             (Some(r), Some(nd)) => format!(
                 " Reference index ratio `{r:.3}x`; SKU-normalized wall delta: **{}**.",
@@ -359,7 +517,7 @@ pub fn render_diff_markdown(diff: &ReportDiff) -> String {
             let h_ds = s
                 .head_disk_space_delta_mib
                 .map_or_else(|| "—".to_string(), |v| format!("{v:+} MiB"));
-            let safe_name = sanitize_md_plain(&s.name);
+            let safe_name = escape_table_cell(&s.name);
             let _ = writeln!(
                 out,
                 "| {safe_name} | `{}` | {b_dur} | {h_dur} | `{}` | `{:+} MiB` | `{b_ds} → {h_ds}` |",
@@ -373,17 +531,17 @@ pub fn render_diff_markdown(diff: &ReportDiff) -> String {
     if !diff.added_findings.is_empty() || !diff.resolved_findings.is_empty() {
         let _ = writeln!(out, "\n### Finding Changes\n");
         for f in &diff.added_findings {
-            let _ = writeln!(out, "- **Added:** {}", sanitize_md_plain(f));
+            let _ = writeln!(out, "- **Added:** {}", escape_table_cell(f));
         }
         for f in &diff.resolved_findings {
-            let _ = writeln!(out, "- **Resolved:** {}", sanitize_md_plain(f));
+            let _ = writeln!(out, "- **Resolved:** {}", escape_table_cell(f));
         }
     }
 
     out
 }
 
-fn aggregate_job_totals(report: &XrayReport) -> (f64, u64, f64, f64, f64, Option<u64>) {
+fn aggregate_job_totals(report: &DiffReportInput) -> (f64, u64, f64, f64, f64, Option<u64>) {
     let interval_s = report.collector_meta.sample_interval_ms.max(1) as f64 / 1000.0;
     let core_s: f64 = report
         .samples
@@ -420,12 +578,12 @@ fn aggregate_job_totals(report: &XrayReport) -> (f64, u64, f64, f64, f64, Option
     (core_s, peak_mem, disk_w, net_rx, net_tx, min_root)
 }
 
-fn build_step_diffs(base: &XrayReport, head: &XrayReport) -> Vec<StepDiff> {
-    let mut base_map: HashMap<&str, &xray_protocol::StepSummary> = HashMap::new();
+fn build_step_diffs(base: &DiffReportInput, head: &DiffReportInput) -> Vec<StepDiff> {
+    let mut base_map: HashMap<&str, &DiffStep> = HashMap::new();
     for s in base.steps.iter().filter(|s| !s.skipped) {
         base_map.entry(s.name.as_str()).or_insert(s);
     }
-    let mut head_map: HashMap<&str, &xray_protocol::StepSummary> = HashMap::new();
+    let mut head_map: HashMap<&str, &DiffStep> = HashMap::new();
     for s in head.steps.iter().filter(|s| !s.skipped) {
         head_map.entry(s.name.as_str()).or_insert(s);
     }

@@ -247,6 +247,7 @@ pub fn run_sampler_daemon(config: &DaemonConfig) -> Result<SamplerRunOutput, Sam
 
     let mut samples_collected = 0u64;
     let mut samples_dropped = 0u64;
+    let mut line_buf = Vec::with_capacity(1024);
     let mut next_sample_at = start_instant + sample_interval;
     let mut next_proc_at = start_instant;
 
@@ -280,7 +281,7 @@ pub fn run_sampler_daemon(config: &DaemonConfig) -> Result<SamplerRunOutput, Sam
                 &mut total_oom_kills,
             );
             baseline = new_base;
-            if write_sample_line(&mut writer, &sample).is_ok() {
+            if write_sample_line(&mut writer, &mut line_buf, &sample).is_ok() {
                 samples_collected = samples_collected.saturating_add(1);
                 if samples_collected.is_multiple_of(5) {
                     let _ = writer.flush();
@@ -314,7 +315,7 @@ pub fn run_sampler_daemon(config: &DaemonConfig) -> Result<SamplerRunOutput, Sam
             &mut net_accum,
             &mut total_oom_kills,
         );
-        if write_sample_line(&mut writer, &sample).is_ok() {
+        if write_sample_line(&mut writer, &mut line_buf, &sample).is_ok() {
             samples_collected = samples_collected.saturating_add(1);
         } else {
             samples_dropped = samples_dropped.saturating_add(1);
@@ -748,12 +749,20 @@ fn take_sample(
     (sample, curr)
 }
 
-fn write_sample_line(writer: &mut BufWriter<File>, sample: &Sample1Hz) -> Result<(), SamplerError> {
-    serde_json::to_writer(&mut *writer, sample)?;
-    writer.write_all(b"\n").map_err(|source| SamplerError::Io {
-        path: PathBuf::from("samples.jsonl"),
-        source,
-    })
+fn write_sample_line(
+    writer: &mut BufWriter<File>,
+    line_buf: &mut Vec<u8>,
+    sample: &Sample1Hz,
+) -> Result<(), SamplerError> {
+    line_buf.clear();
+    serde_json::to_writer(&mut *line_buf, sample)?;
+    line_buf.push(b'\n');
+    writer
+        .write_all(line_buf)
+        .map_err(|source| SamplerError::Io {
+            path: PathBuf::from("samples.jsonl"),
+            source,
+        })
 }
 
 fn write_pid_file_atomic(path: &Path, pid: u32) -> Result<(), SamplerError> {
@@ -763,7 +772,7 @@ fn write_pid_file_atomic(path: &Path, pid: u32) -> Result<(), SamplerError> {
 
 fn interruptible_sleep(dur: Duration) {
     let ts = libc::timespec {
-        tv_sec: dur.as_secs() as libc::time_t,
+        tv_sec: dur.as_secs().min(i64::MAX as u64) as i64,
         tv_nsec: i64::from(dur.subsec_nanos()),
     };
     // SAFETY: `ts` is a valid initialized `timespec`. Because signal handlers are installed
