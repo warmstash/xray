@@ -8,8 +8,8 @@ import * as path from "node:path";
 import * as zlib from "node:zlib";
 import * as core from "./core";
 
-export const DEFAULT_BINARY_CDN_BASE_URL = "https://api.warmstash.com/v1/binaries";
-export const FALLBACK_BINARY_CDN_BASE_URL = "https://releases.warmstash.com";
+export const DEFAULT_BINARY_CDN_BASE_URL = "https://releases.warmstash.com";
+export const FALLBACK_BINARY_CDN_BASE_URL = "https://api.warmstash.com/v1/binaries";
 export const DEFAULT_GITHUB_RELEASES_BASE_URL =
   "https://github.com/warmstash/xray/releases";
 
@@ -627,6 +627,21 @@ async function downloadAndVerify(
     let checksumPromise: Promise<string> | undefined;
 
     if (hasZstdDecompressor()) {
+      const eagerSha = (() => {
+        try {
+          return new URL(src.zstUrl).hostname === "releases.warmstash.com";
+        } catch {
+          return false;
+        }
+      })();
+      if (eagerSha) {
+        checksumPromise = fetchTextBounded(
+          src.checksumUrl,
+          src.allowedAuthOrigin,
+          authToken,
+        );
+        checksumPromise.catch(() => {});
+      }
       const zstOpened = await openUrlStream(
         src.zstUrl,
         src.allowedAuthOrigin,
@@ -634,7 +649,7 @@ async function downloadAndVerify(
         true,
       ).catch(() => null);
       if (zstOpened) {
-        if (!parseHeaderSha256(zstOpened.resp)) {
+        if (!parseHeaderSha256(zstOpened.resp) && !checksumPromise) {
           checksumPromise = fetchTextBounded(
             src.checksumUrl,
             src.allowedAuthOrigin,
