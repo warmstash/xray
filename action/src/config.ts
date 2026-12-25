@@ -84,7 +84,7 @@ export function loadConfig(): ActionConfig {
     xrayVersion: core.getInput("xray-version") || "latest",
     xrayPath: core.getInput("xray-path"),
     binaryCdnUrl,
-    uploadReport: parseBool(core.getInput("upload-report"), false),
+    uploadReport: parseBool(core.getInput("upload-report"), true),
     serverUrl: core.getInput("server-url") || "https://ingest.warmstash.com",
     oidcAudience: core.getInput("oidc-audience") || "warmstash.com",
   };

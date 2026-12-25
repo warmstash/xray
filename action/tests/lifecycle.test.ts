@@ -19,6 +19,9 @@ function resetEnv(tmpDir: string, extra: Record<string, string> = {}): () => voi
       delete process.env[k];
     }
   }
+  delete process.env["ACTIONS_ID_TOKEN_REQUEST_URL"];
+  delete process.env["ACTIONS_ID_TOKEN_REQUEST_TOKEN"];
+  delete process.env["WARMSTASH_DISABLE_TELEMETRY"];
   const summaryFile = path.join(tmpDir, "step_summary.md");
   const outputFile = path.join(tmpDir, "github_output.txt");
   const stateFile = path.join(tmpDir, "github_state.txt");

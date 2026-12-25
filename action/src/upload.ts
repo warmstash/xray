@@ -61,10 +61,21 @@ function tryCompressZstd(raw: Buffer): Buffer | null {
   }
 }
 
+export function isTelemetryDisabled(
+  env: NodeJS.ProcessEnv = process.env,
+): boolean {
+  const raw = (env["WARMSTASH_DISABLE_TELEMETRY"] ?? "").trim().toLowerCase();
+  return raw === "1" || raw === "true" || raw === "yes";
+}
+
 export async function uploadXrayReport(
   opts: UploadReportOptions,
 ): Promise<boolean> {
   const env = opts.env ?? process.env;
+  if (isTelemetryDisabled(env)) {
+    core.info("xray: cloud upload skipped (disabled via WARMSTASH_DISABLE_TELEMETRY)");
+    return false;
+  }
   const fetchImpl = opts.fetchImpl ?? fetch;
   const timeoutMs = opts.timeoutMs ?? 5000;
   const rawBase = opts.serverUrl.trim().replace(/\/+$/, "");

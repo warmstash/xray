@@ -3,7 +3,58 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import test from "node:test";
-import { uploadXrayReport } from "../src/upload";
+import { loadConfig } from "../src/config";
+import { isTelemetryDisabled, uploadXrayReport } from "../src/upload";
+
+test("loadConfig enables uploadReport by default and supports opt-out", () => {
+  const saved = process.env["INPUT_UPLOAD-REPORT"];
+  try {
+    delete process.env["INPUT_UPLOAD-REPORT"];
+    assert.equal(loadConfig().uploadReport, true);
+
+    for (const val of ["false", "0", "no"]) {
+      process.env["INPUT_UPLOAD-REPORT"] = val;
+      assert.equal(loadConfig().uploadReport, false);
+    }
+  } finally {
+    if (saved === undefined) {
+      delete process.env["INPUT_UPLOAD-REPORT"];
+    } else {
+      process.env["INPUT_UPLOAD-REPORT"] = saved;
+    }
+  }
+});
+
+test("uploadXrayReport skips without fetching when WARMSTASH_DISABLE_TELEMETRY is set", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "xray-up-"));
+  const file = path.join(dir, "xray-report.json");
+  fs.writeFileSync(file, JSON.stringify({ schema_version: "1.0" }), "utf8");
+  let fetchCalls = 0;
+  try {
+    for (const val of ["true", "1", "yes"]) {
+      const env = {
+        WARMSTASH_DISABLE_TELEMETRY: val,
+        ACTIONS_ID_TOKEN_REQUEST_URL: "https://token.example/oidc",
+        ACTIONS_ID_TOKEN_REQUEST_TOKEN: "req-tok",
+      };
+      assert.equal(isTelemetryDisabled(env), true);
+      const res = await uploadXrayReport({
+        reportJsonPath: file,
+        serverUrl: "https://ingest.warmstash.com",
+        oidcAudience: "warmstash.com",
+        env,
+        fetchImpl: async () => {
+          fetchCalls += 1;
+          return new Response("unexpected", { status: 500 });
+        },
+      });
+      assert.equal(res, false);
+    }
+    assert.equal(fetchCalls, 0);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
 
 test("uploadXrayReport skips cleanly when OIDC env is absent", async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "xray-up-"));

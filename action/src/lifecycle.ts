@@ -328,6 +328,14 @@ export async function runPost(overrides: LifecycleOverrides = {}): Promise<void>
       if (config.artifactName && files.length > 0) {
         await maybeUploadArtifact(config.artifactName, config.artifactRetentionDays, files, overrides.fetchImpl);
       }
+      if (config.uploadReport && files[0]) {
+        await uploadXrayReport({
+          reportJsonPath: files[0],
+          serverUrl: config.serverUrl,
+          oidcAudience: config.oidcAudience,
+          fetchImpl: overrides.fetchImpl,
+        });
+      }
       return;
     }
 
