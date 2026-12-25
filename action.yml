@@ -1,5 +1,5 @@
 name: 'WarmStash X-Ray'
-description: 'Zero-backend, fail-open job-local GitHub Actions flight recorder and resource X-Ray report'
+description: 'Fail-open GitHub Actions flight recorder and resource X-Ray report (opt-out cloud upload via keyless OIDC)'
 author: 'WarmStash Team'
 branding:
   icon: 'activity'

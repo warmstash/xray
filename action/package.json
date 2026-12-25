@@ -1,7 +1,7 @@
 {
   "name": "warmstash-xray-action",
   "version": "1.0.0",
-  "description": "Zero-backend, fail-open job-local GitHub Actions flight recorder Action wrapper",
+  "description": "Fail-open GitHub Actions flight recorder Action wrapper with opt-out WarmStash Cloud OIDC upload",
   "private": true,
   "scripts": {
     "build": "node build.mjs",

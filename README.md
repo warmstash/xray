@@ -1,6 +1,6 @@
 # warmstash/xray
 
-Zero-backend, fail-open, job-local GitHub Actions flight recorder and report generator.
+Fail-open GitHub Actions flight recorder and report generator with local summaries and opt-out WarmStash Cloud OIDC upload.
 
 See [warmstash.com](https://warmstash.com) for full documentation, benchmarks, and cloud analytics.
 
