@@ -110,3 +110,42 @@ test("uploadXrayReport mints OIDC token and posts to /v1/ingest/xray", async () 
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("uploadXrayReport reuses preMintedToken without calling OIDC endpoint and zstd-compresses", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "xray-up-pre-"));
+  const file = path.join(dir, "xray-report.json");
+  fs.writeFileSync(
+    file,
+    JSON.stringify({ schema_version: "1.0", padding: "z".repeat(4096) }),
+    "utf8",
+  );
+  const seen: Array<{ url: string; auth: string; enc: string }> = [];
+  try {
+    const ok = await uploadXrayReport({
+      reportJsonPath: file,
+      serverUrl: "https://ingest.warmstash.com",
+      oidcAudience: "warmstash.com",
+      preMintedToken: "preminted-jwt",
+      env: {
+        ACTIONS_ID_TOKEN_REQUEST_URL: "https://token.example/oidc",
+        ACTIONS_ID_TOKEN_REQUEST_TOKEN: "req-tok",
+      },
+      fetchImpl: async (input, init) => {
+        const h = new Headers(init?.headers);
+        seen.push({
+          url: String(input),
+          auth: h.get("Authorization") ?? "",
+          enc: h.get("Content-Encoding") ?? "",
+        });
+        return new Response(JSON.stringify({ status: "accepted" }), { status: 202 });
+      },
+    });
+    assert.equal(ok, true);
+    assert.equal(seen.length, 1);
+    assert.equal(seen[0]?.url, "https://ingest.warmstash.com/v1/ingest/xray");
+    assert.equal(seen[0]?.auth, "Bearer preminted-jwt");
+    assert.equal(seen[0]?.enc, "zstd");
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

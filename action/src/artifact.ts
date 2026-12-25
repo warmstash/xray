@@ -67,7 +67,7 @@ export function buildZipBuffer(entries: ZipEntryInput[]): Buffer {
   for (const entry of entries) {
     const nameBuf = Buffer.from(entry.name.replace(/\\/g, "/"), "utf8");
     const checksum = crc32(entry.data);
-    const compressed = zlib.deflateRawSync(entry.data, { level: 6 });
+    const compressed = zlib.deflateRawSync(entry.data, { level: 1 });
 
     const localHeader = Buffer.alloc(30);
     localHeader.writeUInt32LE(0x04034b50, 0);

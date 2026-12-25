@@ -5,9 +5,11 @@ import * as http from "node:http";
 import * as https from "node:https";
 import * as os from "node:os";
 import * as path from "node:path";
+import * as zlib from "node:zlib";
 import * as core from "./core";
 
-export const DEFAULT_BINARY_CDN_BASE_URL = "https://releases.warmstash.com";
+export const DEFAULT_BINARY_CDN_BASE_URL = "https://api.warmstash.com/v1/binaries";
+export const FALLBACK_BINARY_CDN_BASE_URL = "https://releases.warmstash.com";
 export const DEFAULT_GITHUB_RELEASES_BASE_URL =
   "https://github.com/warmstash/xray/releases";
 
@@ -157,6 +159,15 @@ function whichExecutable(name: string): string | null {
   return null;
 }
 
+interface NativeZstdZlib {
+  createZstdDecompress?: () => NodeJS.ReadWriteStream;
+}
+
+function getNativeZstdDecompress(): (() => NodeJS.ReadWriteStream) | null {
+  const fn = (zlib as unknown as NativeZstdZlib).createZstdDecompress;
+  return typeof fn === "function" ? fn : null;
+}
+
 let cachedZstdCli: boolean | undefined;
 
 function hasZstdCli(): boolean {
@@ -164,6 +175,10 @@ function hasZstdCli(): boolean {
     cachedZstdCli = whichExecutable("zstd") !== null;
   }
   return cachedZstdCli;
+}
+
+function hasZstdDecompressor(): boolean {
+  return getNativeZstdDecompress() !== null || hasZstdCli();
 }
 
 function hashesEqualHex(a: string, b: string): boolean {
@@ -397,11 +412,106 @@ async function streamPlainToFile(
   };
 }
 
+async function streamNativeZstToFile(
+  resp: http.IncomingMessage,
+  sourceUrl: string,
+  destPath: string,
+  createZstdDecompress: () => NodeJS.ReadWriteStream,
+): Promise<StreamResult> {
+  const headerSha256 = parseHeaderSha256(resp);
+  const compressedHash = crypto.createHash("sha256");
+  const decompressedHash = crypto.createHash("sha256");
+  let total = 0;
+
+  const decoder = createZstdDecompress() as NodeJS.ReadWriteStream & {
+    destroy?: (err?: Error) => void;
+  };
+  const out = fs.createWriteStream(destPath, { mode: 0o755 });
+  const timer = setTimeout(() => {
+    const err = new Error(`Download timed out for ${sourceUrl}`);
+    resp.destroy(err);
+    decoder.destroy?.(err);
+    out.destroy(err);
+  }, STREAM_TIMEOUT_MS);
+
+  const decoderError = new Promise<never>((_resolve, reject) => {
+    decoder.once("error", (err: Error) => {
+      resp.destroy(err);
+      out.destroy(err);
+      reject(err);
+    });
+  });
+  decoderError.catch(() => {});
+
+  const readOut = (async () => {
+    for await (const chunk of decoder) {
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      total += buf.length;
+      if (total > MAX_DECOMPRESSED_BINARY_BYTES) {
+        const err = new Error(
+          `Decompressed binary exceeded ${MAX_DECOMPRESSED_BINARY_BYTES} bytes`,
+        );
+        decoder.destroy?.(err);
+        throw err;
+      }
+      decompressedHash.update(buf);
+      if (!out.write(buf)) {
+        await waitForDrain(out, false);
+      }
+    }
+    await new Promise<void>((resolve, reject) => {
+      out.once("close", () => resolve());
+      out.once("error", reject);
+      out.end();
+    });
+  })();
+
+  const feedIn = (async () => {
+    try {
+      for await (const chunk of resp) {
+        const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+        compressedHash.update(buf);
+        if (!decoder.write(buf)) {
+          await waitForDrain(decoder, true);
+        }
+      }
+      if (!resp.complete) {
+        throw new Error(`Truncated .zst response from ${sourceUrl}`);
+      }
+    } finally {
+      decoder.end();
+    }
+  })();
+
+  try {
+    await Promise.race([Promise.all([feedIn, readOut]), decoderError]);
+  } catch (err) {
+    resp.destroy();
+    decoder.destroy?.();
+    out.destroy();
+    throw err;
+  } finally {
+    clearTimeout(timer);
+  }
+
+  return {
+    compressedSha256: compressedHash.digest("hex").toLowerCase(),
+    decompressedSha256: decompressedHash.digest("hex").toLowerCase(),
+    decompressedBytes: total,
+    headerSha256,
+    sourceUrl,
+  };
+}
+
 async function streamZstToFile(
   resp: http.IncomingMessage,
   sourceUrl: string,
   destPath: string,
 ): Promise<StreamResult> {
+  const nativeFactory = getNativeZstdDecompress();
+  if (nativeFactory) {
+    return streamNativeZstToFile(resp, sourceUrl, destPath, nativeFactory);
+  }
   const headerSha256 = parseHeaderSha256(resp);
   const compressedHash = crypto.createHash("sha256");
   const decompressedHash = crypto.createHash("sha256");
@@ -516,7 +626,7 @@ async function downloadAndVerify(
     let streamed: StreamResult | undefined;
     let checksumPromise: Promise<string> | undefined;
 
-    if (hasZstdCli()) {
+    if (hasZstdDecompressor()) {
       const zstOpened = await openUrlStream(
         src.zstUrl,
         src.allowedAuthOrigin,
@@ -666,7 +776,7 @@ export async function locateOrInstallXray(
     return cachedBinPath;
   }
 
-  // 4. Remote download (CDN first, GitHub Releases fallback).
+  // 4. Remote download (edge CDN first, direct R2 fallback when using default CDN, GitHub Releases fallback).
   const sources: BinarySource[] = [];
   const cdnBase = (opts.binaryCdnUrl ?? "").trim().replace(/\/+$/, "");
   if (cdnBase) {
@@ -677,6 +787,14 @@ export async function locateOrInstallXray(
       checksumUrl: `${base}.sha256`,
       allowedAuthOrigin: opts.authOrigin,
     });
+    if (cdnBase === DEFAULT_BINARY_CDN_BASE_URL) {
+      const fallbackBase = `${FALLBACK_BINARY_CDN_BASE_URL}/xray/${encodeURIComponent(version)}/xray-${target}`;
+      sources.push({
+        binaryUrl: fallbackBase,
+        zstUrl: `${fallbackBase}.zst`,
+        checksumUrl: `${fallbackBase}.sha256`,
+      });
+    }
   }
 
   const ghBaseRaw =

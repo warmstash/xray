@@ -57,7 +57,7 @@ inputs:
   binary-cdn-url:
     description: 'Override base URL for .zst binary distribution (set empty string to force GitHub Releases fallback).'
     required: false
-    default: 'https://releases.warmstash.com'
+    default: 'https://api.warmstash.com/v1/binaries'
   upload-report:
     description: 'Upload xray-report.json to WarmStash Cloud via keyless GitHub OIDC (enabled by default; set false or WARMSTASH_DISABLE_TELEMETRY=true to opt out; fail-open when id-token: write is absent).'
     required: false

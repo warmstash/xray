@@ -407,13 +407,27 @@ jobs:
             git_auth push origin "refs/tags/${TAG}"
           fi
 
+          if [[ -n "$MAJOR_TAG" || -n "$EXTRA_MAJOR_TAG" ]]; then
+            DIST_INDEX="$(mktemp)"
+            trap 'rm -f "$DIST_INDEX"' EXIT
+            GIT_INDEX_FILE="$DIST_INDEX" git read-tree --empty
+            for dist_file in action.yml README.md LICENSE-APACHE LICENSE-MIT dist/pre.js dist/main.js dist/post.js; do
+              blob_sha="$(git rev-parse "${TARGET_SHA}:${dist_file}")"
+              GIT_INDEX_FILE="$DIST_INDEX" git update-index --add --cacheinfo "100644,${blob_sha},${dist_file}"
+            done
+            DIST_TREE="$(GIT_INDEX_FILE="$DIST_INDEX" git write-tree)"
+            DIST_COMMIT="$(git commit-tree "$DIST_TREE" -m "WarmStash X-Ray ${TAG} (dist)")"
+            rm -f "$DIST_INDEX"
+            trap - EXIT
+          fi
+
           if [[ -n "$MAJOR_TAG" ]]; then
-            git tag -fa "$MAJOR_TAG" -m "WarmStash X-Ray ${TAG}" "$TARGET_SHA"
+            git tag -fa "$MAJOR_TAG" -m "WarmStash X-Ray ${TAG}" "$DIST_COMMIT"
             git_auth push --force origin "refs/tags/${MAJOR_TAG}"
           fi
 
           if [[ -n "$EXTRA_MAJOR_TAG" ]]; then
-            git tag -fa "$EXTRA_MAJOR_TAG" -m "WarmStash X-Ray ${TAG}" "$TARGET_SHA"
+            git tag -fa "$EXTRA_MAJOR_TAG" -m "WarmStash X-Ray ${TAG}" "$DIST_COMMIT"
             git_auth push --force origin "refs/tags/${EXTRA_MAJOR_TAG}"
           fi
 

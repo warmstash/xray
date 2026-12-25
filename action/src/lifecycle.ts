@@ -1,10 +1,10 @@
-import { execFileSync, spawn } from "node:child_process";
+import { execFile, execFileSync, spawn } from "node:child_process";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { fetchJobSteps } from "./api";
 import { uploadReportArtifact } from "./artifact";
 import { assertHttpsUrl, detectLinuxTarget, ensureScopedTempDir, locateOrInstallXray } from "./binary";
-import { uploadXrayReport } from "./upload";
+import { isTelemetryDisabled, mintOidcToken, uploadXrayReport } from "./upload";
 import { loadConfig, resolveOutputPaths, resolveStateDir } from "./config";
 import * as core from "./core";
 import {
@@ -329,7 +329,7 @@ async function stopSamplerDaemon(
     if (!isPidAlive(pid)) {
       return;
     }
-    await new Promise((r) => setTimeout(r, 50));
+    await new Promise((r) => setTimeout(r, 10));
   }
   if (process.platform === "linux") {
     const comm = readLinuxProcComm(pid);
@@ -349,6 +349,28 @@ async function stopSamplerDaemon(
   }
 }
 
+function execFileAsync(
+  file: string,
+  args: string[],
+  opts: { timeout: number; env: Record<string, string> },
+): Promise<void> {
+  return new Promise((resolve, reject) => {
+    execFile(
+      file,
+      args,
+      {
+        timeout: opts.timeout,
+        env: opts.env,
+        stdio: ["ignore", "pipe", "pipe"],
+      } as unknown as Parameters<typeof execFile>[2],
+      (err) => {
+        if (err) reject(err);
+        else resolve();
+      },
+    );
+  });
+}
+
 export async function runPost(overrides: LifecycleOverrides = {}): Promise<void> {
   try {
     if (core.getState("xray_disabled") === "true") {
@@ -361,16 +383,29 @@ export async function runPost(overrides: LifecycleOverrides = {}): Promise<void>
     }
     if (core.getState("xray_mode") === "fallback") {
       const files = runFallbackPost(stateDir, config);
+      const tasks: Array<Promise<unknown>> = [];
       if (config.artifactName && files.length > 0) {
-        await maybeUploadArtifact(config.artifactName, config.artifactRetentionDays, files, overrides.fetchImpl);
+        tasks.push(
+          maybeUploadArtifact(
+            config.artifactName,
+            config.artifactRetentionDays,
+            files,
+            overrides.fetchImpl,
+          ),
+        );
       }
       if (config.uploadReport && files[0]) {
-        await uploadXrayReport({
-          reportJsonPath: files[0],
-          serverUrl: config.serverUrl,
-          oidcAudience: config.oidcAudience,
-          fetchImpl: overrides.fetchImpl,
-        });
+        tasks.push(
+          uploadXrayReport({
+            reportJsonPath: files[0],
+            serverUrl: config.serverUrl,
+            oidcAudience: config.oidcAudience,
+            fetchImpl: overrides.fetchImpl,
+          }),
+        );
+      }
+      if (tasks.length > 0) {
+        await Promise.all(tasks);
       }
       return;
     }
@@ -383,11 +418,9 @@ export async function runPost(overrides: LifecycleOverrides = {}): Promise<void>
 
     const daemonPid = Number.parseInt(core.getState("xray_daemon_pid") || "0", 10);
     const daemonStartTime = core.getState("xray_daemon_start_time") || "";
-    await stopSamplerDaemon(stateDir, daemonPid, daemonStartTime);
-
     const toolEnv = buildMinimalToolEnv();
 
-    // Bounded workspace forensics (fail-open).
+    // Phase 1: overlap sampler stop, workspace forensics, Jobs API step overlay, and OIDC mint.
     const workspace = process.env["GITHUB_WORKSPACE"]?.trim();
     const forensicsArgs = [
       "forensics",
@@ -399,52 +432,75 @@ export async function runPost(overrides: LifecycleOverrides = {}): Promise<void>
     if (workspace) {
       forensicsArgs.push("--workspace", workspace);
     }
-    try {
-      execFileSync(xrayBin, forensicsArgs, {
-        timeout: 500,
-        env: toolEnv,
-        stdio: ["ignore", "pipe", "pipe"],
-      });
-    } catch (err) {
+
+    const forensicsTask = execFileAsync(xrayBin, forensicsArgs, {
+      timeout: 500,
+      env: toolEnv,
+    }).catch((err) => {
       core.info(
         `xray: forensics skipped (${err instanceof Error ? err.message : String(err)})`,
       );
-    }
+    });
 
-    // Optional single-call GitHub Jobs API step-name overlay (skipped in minimal mode; fail-open).
-    let apiStepsPath: string | undefined;
-    if (
-      config.telemetryLevel !== "minimal" &&
-      config.fetchStepNames &&
-      config.githubToken
-    ) {
-      const preMs = Number.parseInt(
-        core.getState("xray_pre_started_at_ms") || "0",
-        10,
-      );
-      const pinnedApiBase =
-        overrides.apiBaseUrl ||
-        core.getState("xray_github_api_url") ||
-        "https://api.github.com";
-      const apiSteps = await fetchJobSteps({
-        token: config.githubToken,
-        repository: process.env["GITHUB_REPOSITORY"] || "",
-        runId: process.env["GITHUB_RUN_ID"] || "",
-        runAttempt: process.env["GITHUB_RUN_ATTEMPT"] || undefined,
-        runnerName: process.env["RUNNER_NAME"] || undefined,
-        preStartedAtMs: preMs > 0 ? preMs : undefined,
-        apiBaseUrl: pinnedApiBase,
-        timeoutMs: overrides.apiTimeoutMs ?? 3000,
-        fetchImpl: overrides.fetchImpl,
-      });
-      if (apiSteps) {
-        apiStepsPath = path.join(stateDir, "api-steps.json");
-        fs.writeFileSync(apiStepsPath, JSON.stringify(apiSteps), {
-          encoding: "utf8",
-          mode: 0o600,
+    const apiStepsTask = (async (): Promise<string | undefined> => {
+      if (
+        config.telemetryLevel !== "minimal" &&
+        config.fetchStepNames &&
+        config.githubToken
+      ) {
+        const preMs = Number.parseInt(
+          core.getState("xray_pre_started_at_ms") || "0",
+          10,
+        );
+        const pinnedApiBase =
+          overrides.apiBaseUrl ||
+          core.getState("xray_github_api_url") ||
+          "https://api.github.com";
+        const apiSteps = await fetchJobSteps({
+          token: config.githubToken,
+          repository: process.env["GITHUB_REPOSITORY"] || "",
+          runId: process.env["GITHUB_RUN_ID"] || "",
+          runAttempt: process.env["GITHUB_RUN_ATTEMPT"] || undefined,
+          runnerName: process.env["RUNNER_NAME"] || undefined,
+          preStartedAtMs: preMs > 0 ? preMs : undefined,
+          apiBaseUrl: pinnedApiBase,
+          timeoutMs: overrides.apiTimeoutMs ?? 3000,
+          fetchImpl: overrides.fetchImpl,
         });
+        if (apiSteps) {
+          const outPath = path.join(stateDir, "api-steps.json");
+          fs.writeFileSync(outPath, JSON.stringify(apiSteps), {
+            encoding: "utf8",
+            mode: 0o600,
+          });
+          return outPath;
+        }
       }
-    }
+      return undefined;
+    })();
+
+    const oidcMintTask = (async (): Promise<string | null | undefined> => {
+      if (!config.uploadReport || isTelemetryDisabled(process.env)) {
+        return undefined;
+      }
+      try {
+        return await mintOidcToken(
+          config.oidcAudience,
+          process.env,
+          overrides.fetchImpl ?? fetch,
+          3000,
+        );
+      } catch {
+        return null;
+      }
+    })();
+
+    const [, , apiStepsPath, preMintedToken] = await Promise.all([
+      stopSamplerDaemon(stateDir, daemonPid, daemonStartTime),
+      forensicsTask,
+      apiStepsTask,
+      oidcMintTask,
+    ]);
 
     const { reportJsonPath, reportMdPath, reportHtmlPath } = resolveOutputPaths(
       stateDir,
@@ -503,26 +559,35 @@ export async function runPost(overrides: LifecycleOverrides = {}): Promise<void>
       `xray: avg ${summary.avg_active_cores} cores, peak ${summary.peak_mem_used_mib} MiB RAM, ${summary.findings_count} finding(s), top=${summary.top_bottleneck}`,
     );
 
+    const postUploads: Array<Promise<unknown>> = [];
     if (config.artifactName) {
       const uploadFiles = [summary.report_json_path, summary.report_md_path];
       if (summary.report_html_path) {
         uploadFiles.push(summary.report_html_path);
       }
-      await maybeUploadArtifact(
-        config.artifactName,
-        config.artifactRetentionDays,
-        uploadFiles,
-        overrides.fetchImpl,
+      postUploads.push(
+        maybeUploadArtifact(
+          config.artifactName,
+          config.artifactRetentionDays,
+          uploadFiles,
+          overrides.fetchImpl,
+        ),
       );
     }
 
     if (config.uploadReport) {
-      await uploadXrayReport({
-        reportJsonPath: summary.report_json_path,
-        serverUrl: config.serverUrl,
-        oidcAudience: config.oidcAudience,
-        fetchImpl: overrides.fetchImpl,
-      });
+      postUploads.push(
+        uploadXrayReport({
+          reportJsonPath: summary.report_json_path,
+          serverUrl: config.serverUrl,
+          oidcAudience: config.oidcAudience,
+          fetchImpl: overrides.fetchImpl,
+          preMintedToken,
+        }),
+      );
+    }
+    if (postUploads.length > 0) {
+      await Promise.all(postUploads);
     }
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);

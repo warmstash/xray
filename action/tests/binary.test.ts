@@ -8,6 +8,8 @@ import * as assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import {
   ChecksumMismatchError,
+  DEFAULT_BINARY_CDN_BASE_URL,
+  FALLBACK_BINARY_CDN_BASE_URL,
   detectLinuxTarget,
   locateOrInstallXray,
 } from "../src/binary";
@@ -40,6 +42,8 @@ function startServer(
 
 describe("binary downloader & verification", () => {
   it("detects linux-x64 and linux-arm64 targets only", () => {
+    assert.equal(DEFAULT_BINARY_CDN_BASE_URL, "https://api.warmstash.com/v1/binaries");
+    assert.equal(FALLBACK_BINARY_CDN_BASE_URL, "https://releases.warmstash.com");
     assert.equal(detectLinuxTarget("linux", "x64"), "linux-x64");
     assert.equal(detectLinuxTarget("linux", "arm64"), "linux-arm64");
     assert.equal(detectLinuxTarget("darwin", "arm64"), null);

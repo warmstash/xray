@@ -61,7 +61,7 @@ function parseNonNegativeInt(raw: string, defaultValue: number): number {
 export function loadConfig(): ActionConfig {
   const rawCdn = process.env["INPUT_BINARY-CDN-URL"];
   const binaryCdnUrl =
-    rawCdn === undefined ? "https://releases.warmstash.com" : rawCdn.trim();
+    rawCdn === undefined ? "https://api.warmstash.com/v1/binaries" : rawCdn.trim();
   const githubToken = core.getInput("github-token");
   if (githubToken) {
     core.setSecret(githubToken);

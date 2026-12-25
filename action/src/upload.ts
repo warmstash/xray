@@ -1,5 +1,6 @@
 import { execFileSync } from "node:child_process";
 import * as fs from "node:fs";
+import * as zlib from "node:zlib";
 import { assertHttpsUrl } from "./binary";
 import * as core from "./core";
 
@@ -10,9 +11,20 @@ export interface UploadReportOptions {
   env?: NodeJS.ProcessEnv;
   fetchImpl?: typeof fetch;
   timeoutMs?: number;
+  preMintedToken?: string | null;
 }
 
-async function mintOidcToken(
+interface NativeZstdCompressZlib {
+  zstdCompressSync?: (
+    buf: Buffer,
+    options?: { params?: Record<number, number> },
+  ) => Buffer;
+  constants?: {
+    ZSTD_c_compressionLevel?: number;
+  };
+}
+
+export async function mintOidcToken(
   audience: string,
   env: NodeJS.ProcessEnv,
   fetchImpl: typeof fetch,
@@ -48,6 +60,19 @@ async function mintOidcToken(
 }
 
 function tryCompressZstd(raw: Buffer): Buffer | null {
+  const native = zlib as unknown as NativeZstdCompressZlib;
+  if (typeof native.zstdCompressSync === "function") {
+    try {
+      const levelKey = native.constants?.ZSTD_c_compressionLevel;
+      const out =
+        typeof levelKey === "number"
+          ? native.zstdCompressSync(raw, { params: { [levelKey]: 3 } })
+          : native.zstdCompressSync(raw);
+      return out.length > 0 && out.length < raw.length ? Buffer.from(out) : null;
+    } catch {
+      // Fall through to CLI fallback.
+    }
+  }
   try {
     const out = execFileSync("zstd", ["-q", "-3", "--stdout"], {
       input: raw,
@@ -94,12 +119,15 @@ export async function uploadXrayReport(
     return false;
   }
   try {
-    const token = await mintOidcToken(
-      opts.oidcAudience,
-      env,
-      fetchImpl,
-      Math.min(timeoutMs, 3000),
-    );
+    const token =
+      opts.preMintedToken !== undefined
+        ? opts.preMintedToken
+        : await mintOidcToken(
+            opts.oidcAudience,
+            env,
+            fetchImpl,
+            Math.min(timeoutMs, 3000),
+          );
     if (!token) {
       core.info("xray: cloud upload skipped (OIDC token unavailable)");
       return false;
