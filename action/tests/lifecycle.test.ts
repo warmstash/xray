@@ -350,4 +350,85 @@ describe("lifecycle & chaos tests", () => {
       }
     }
   });
+
+  it("appends cloud dashboard link in step summary based on upload outcome and opt-out", async () => {
+    const cases: Array<{
+      name: string;
+      extraEnv: Record<string, string>;
+      expectSubstr: string;
+      forbidSubstr: string;
+    }> = [
+      {
+        name: "uploaded",
+        extraEnv: {
+          ACTIONS_ID_TOKEN_REQUEST_URL: "https://token.example/oidc",
+          ACTIONS_ID_TOKEN_REQUEST_TOKEN: "req-tok",
+        },
+        expectSubstr: "Aggregated 30-day trends",
+        forbidSubstr: "permissions: { id-token: write }",
+      },
+      {
+        name: "oidc_unavailable",
+        extraEnv: {},
+        expectSubstr: "permissions: { id-token: write }",
+        forbidSubstr: "Aggregated 30-day trends",
+      },
+      {
+        name: "upload_report_false",
+        extraEnv: { "INPUT_UPLOAD-REPORT": "false" },
+        expectSubstr: "",
+        forbidSubstr: "30-day trends &amp; runner lottery",
+      },
+      {
+        name: "telemetry_disabled_env",
+        extraEnv: { WARMSTASH_DISABLE_TELEMETRY: "true" },
+        expectSubstr: "",
+        forbidSubstr: "30-day trends &amp; runner lottery",
+      },
+    ];
+
+    for (const tc of cases) {
+      const tmp = makeTempDir(`xray-lc-cloud-${tc.name}-`);
+      const restore = resetEnv(tmp, {
+        "INPUT_XRAY-PATH": REAL_BIN,
+        ...tc.extraEnv,
+      });
+      try {
+        await runPre({ platform: "linux", arch: process.arch });
+        runMain();
+        await new Promise((r) => setTimeout(r, 400));
+        await runPost({
+          fetchImpl: async (input) => {
+            const url = String(input);
+            if (url.startsWith("https://token.example/oidc")) {
+              return new Response(JSON.stringify({ value: "signed-jwt" }), { status: 200 });
+            }
+            return new Response(JSON.stringify({ status: "accepted" }), { status: 202 });
+          },
+        });
+        assert.equal(process.exitCode, 0, tc.name);
+        const summary = fs.readFileSync(process.env["GITHUB_STEP_SUMMARY"] ?? "", "utf8");
+        if (tc.expectSubstr) {
+          assert.ok(summary.includes(tc.expectSubstr), `${tc.name}: expected "${tc.expectSubstr}"`);
+          assert.ok(summary.includes("https://app.warmstash.com/xray"), `${tc.name}: expected link`);
+        }
+        if (tc.forbidSubstr) {
+          assert.ok(!summary.includes(tc.forbidSubstr), `${tc.name}: forbid "${tc.forbidSubstr}"`);
+        }
+        if (tc.name === "upload_report_false" || tc.name === "telemetry_disabled_env") {
+          assert.ok(
+            !summary.includes("Aggregated 30-day trends"),
+            `${tc.name}: must omit uploaded nudge`,
+          );
+          assert.ok(
+            !summary.includes("permissions: { id-token: write }"),
+            `${tc.name}: must omit oidc nudge`,
+          );
+        }
+      } finally {
+        restore();
+        fs.rmSync(tmp, { recursive: true, force: true });
+      }
+    }
+  });
 });

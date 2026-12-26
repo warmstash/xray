@@ -163,7 +163,7 @@ NET   ▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁�
 <summary>Collector Self-Overhead & Scope Note</summary>
 
 - `xray v0.1.0` · `100` samples collected (`0` dropped) · Sampler CPU: `85 ms` (`0.09%` of 1 core) · Peak RSS: `2.1 MiB` · Forensics: `12 ms`
-- Single-job local report only; live cross-org fleet landing shares and SKU-normalized trends require the deferred cloud tier.
+- Single-job summary; view 30-day aggregated trends, runner lottery, and 1 Hz timelines at [app.warmstash.com/xray](https://app.warmstash.com/xray).
 
 </details>
 

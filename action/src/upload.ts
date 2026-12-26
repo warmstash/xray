@@ -70,19 +70,26 @@ export function isTelemetryDisabled(
   return raw === "1" || raw === "true" || raw === "yes";
 }
 
-export async function uploadXrayReport(
+export type UploadStatus =
+  | "uploaded"
+  | "disabled"
+  | "oidc_unavailable"
+  | "http_error"
+  | "error";
+
+export async function uploadXrayReportDetailed(
   opts: UploadReportOptions,
-): Promise<boolean> {
+): Promise<UploadStatus> {
   const env = opts.env ?? process.env;
   if (isTelemetryDisabled(env)) {
     core.info("xray: cloud upload skipped (disabled via WARMSTASH_DISABLE_TELEMETRY)");
-    return false;
+    return "disabled";
   }
   const fetchImpl = opts.fetchImpl ?? fetch;
   const timeoutMs = opts.timeoutMs ?? 5000;
   const rawBase = opts.serverUrl.trim().replace(/\/+$/, "");
   if (!rawBase || !existsSync(opts.reportJsonPath)) {
-    return false;
+    return "error";
   }
   let baseUrl: string;
   try {
@@ -93,7 +100,7 @@ export async function uploadXrayReport(
     core.info(
       `xray: cloud upload skipped (${err instanceof Error ? err.message : String(err)})`,
     );
-    return false;
+    return "error";
   }
   try {
     const token =
@@ -106,8 +113,10 @@ export async function uploadXrayReport(
             Math.min(timeoutMs, 3000),
           );
     if (!token) {
-      core.info("xray: cloud upload skipped (OIDC token unavailable)");
-      return false;
+      core.info(
+        "xray: cloud upload skipped (OIDC token unavailable) — add permissions: { id-token: write } to aggregate runs at https://app.warmstash.com/xray",
+      );
+      return "oidc_unavailable";
     }
     const raw = readFileSync(opts.reportJsonPath);
     const compressed = tryCompressZstd(raw);
@@ -127,14 +136,22 @@ export async function uploadXrayReport(
     });
     if (!resp.ok) {
       core.info(`xray: cloud upload skipped (HTTP ${resp.status})`);
-      return false;
+      return "http_error";
     }
-    core.info("xray: report uploaded to WarmStash Cloud");
-    return true;
+    core.info(
+      "xray: report uploaded to WarmStash Cloud — view aggregated trends at https://app.warmstash.com/xray",
+    );
+    return "uploaded";
   } catch (err) {
     core.info(
       `xray: cloud upload skipped (${err instanceof Error ? err.message : String(err)})`,
     );
-    return false;
+    return "error";
   }
+}
+
+export async function uploadXrayReport(
+  opts: UploadReportOptions,
+): Promise<boolean> {
+  return (await uploadXrayReportDetailed(opts)) === "uploaded";
 }

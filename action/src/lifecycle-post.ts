@@ -14,7 +14,25 @@ import {
   readLinuxProcStartTime,
 } from "./lifecycle-shared";
 import type { PlacementHintsPayload } from "./placement";
-import { isTelemetryDisabled, mintOidcToken, uploadXrayReport } from "./upload";
+import {
+  isTelemetryDisabled,
+  mintOidcToken,
+  type UploadStatus,
+  uploadXrayReportDetailed,
+} from "./upload";
+
+function appendCloudSummaryNotice(status: UploadStatus, writeSummary: boolean): void {
+  if (!writeSummary) return;
+  if (status === "uploaded") {
+    core.appendSummary(
+      '\n<sub>Aggregated 30-day trends, runner lottery &amp; 1 Hz timelines → <a href="https://app.warmstash.com/xray">app.warmstash.com/xray</a></sub>\n',
+    );
+  } else if (status === "oidc_unavailable") {
+    core.appendSummary(
+      '\n<sub>View aggregated 30-day trends &amp; runner lottery: add <code>permissions: { id-token: write }</code> to your job and open <a href="https://app.warmstash.com/xray">app.warmstash.com/xray</a>.</sub>\n',
+    );
+  }
+}
 
 function isPidAlive(pid: number): boolean {
   try {
@@ -191,12 +209,12 @@ export async function runPost(overrides: LifecycleOverrides = {}): Promise<void>
       }
       if (config.uploadReport && files[0]) {
         tasks.push(
-          uploadXrayReport({
+          uploadXrayReportDetailed({
             reportJsonPath: files[0],
             serverUrl: config.serverUrl,
             oidcAudience: config.oidcAudience,
             fetchImpl: overrides.fetchImpl,
-          }),
+          }).then((status) => appendCloudSummaryNotice(status, config.writeSummary)),
         );
       }
       if (tasks.length > 0) await Promise.all(tasks);
@@ -322,13 +340,13 @@ export async function runPost(overrides: LifecycleOverrides = {}): Promise<void>
     }
     if (config.uploadReport) {
       postUploads.push(
-        uploadXrayReport({
+        uploadXrayReportDetailed({
           reportJsonPath: s.report_json_path,
           serverUrl: config.serverUrl,
           oidcAudience: config.oidcAudience,
           fetchImpl: overrides.fetchImpl,
           preMintedToken,
-        }),
+        }).then((status) => appendCloudSummaryNotice(status, config.writeSummary)),
       );
     }
     if (postUploads.length > 0) await Promise.all(postUploads);

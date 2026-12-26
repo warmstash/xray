@@ -140,7 +140,7 @@ pub fn render_markdown_summary(report: &XrayReport, title: Option<&str>) -> Stri
     }
     let _ = writeln!(
         out,
-        "- Single-job local report only; live cross-org fleet landing shares and SKU-normalized trends require the deferred cloud tier."
+        "- Single-job summary; view 30-day aggregated trends, runner lottery, and 1 Hz timelines at [app.warmstash.com/xray](https://app.warmstash.com/xray)."
     );
     let _ = writeln!(out, "\n</details>");
 

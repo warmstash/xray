@@ -22,10 +22,17 @@ WarmStash X-Ray is a fail-open Linux flight recorder (`<0.5%` CPU, `<10 MiB` RSS
 ## Quickstart (1 line, zero secrets)
 
 ```yaml
-steps:
-  - uses: warmstash/xray@v1
-  - uses: actions/checkout@v4
-  # ... rest of job ...
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  ci:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: warmstash/xray@v1
+      - uses: actions/checkout@v4
+      # ... rest of job ...
 ```
 
 On Linux (`x64`/`arm64`), `pre` starts the lightweight sampler before your steps run, `main` exports early hardware outputs for downstream gating, and `post` (`post-if: always()`) renders your summary even when a job fails. On macOS and Windows runners, it gracefully emits a basic hardware/duration fallback card and exits `0`.
@@ -157,7 +164,7 @@ See [warmstash.com/mcp](https://warmstash.com/mcp/) for per-agent setup instruct
 | **Low overhead** | `<0.5%` CPU and `<10 MiB` RSS during sampling, plus `<100 ms` bounded workspace forensics. |
 | **Fail-open always** | Runs `post-if: always()` and exits `0` on collector/API errors. macOS and Windows emit a graceful fallback card. |
 | **Allowlist-only redaction** | Child process arguments pass a strict allowlist redactor; secrets, env vars, and source files are never collected. |
-| **Keyless OIDC cloud upload (opt-out)** | `upload-report` defaults to `true` via keyless GitHub OIDC (`permissions: { id-token: write }`, silently skipped when absent). Set `upload-report: false` or `WARMSTASH_DISABLE_TELEMETRY=true` to opt out completely. |
+| **Keyless OIDC cloud upload (opt-out)** | `upload-report` defaults to `true` via keyless GitHub OIDC (`permissions: { id-token: write }`, silently skipped when absent). Open [app.warmstash.com/xray](https://app.warmstash.com/xray) after installing the read-only WarmStash GitHub App to monitor aggregated 30-day trends, runner lottery spread, and 1 Hz timelines. Set `upload-report: false` or `WARMSTASH_DISABLE_TELEMETRY=true` to opt out completely. |
 
 ## Key Inputs
 

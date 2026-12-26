@@ -4,7 +4,11 @@ import * as os from "node:os";
 import * as path from "node:path";
 import test from "node:test";
 import { loadConfig } from "../src/config";
-import { isTelemetryDisabled, uploadXrayReport } from "../src/upload";
+import {
+  isTelemetryDisabled,
+  uploadXrayReport,
+  uploadXrayReportDetailed,
+} from "../src/upload";
 
 test("loadConfig enables uploadReport by default and supports opt-out", () => {
   const saved = process.env["INPUT_UPLOAD-REPORT"];
@@ -145,6 +149,56 @@ test("uploadXrayReport reuses preMintedToken without calling OIDC endpoint and z
     assert.equal(seen[0]?.url, "https://ingest.warmstash.com/v1/ingest/xray");
     assert.equal(seen[0]?.auth, "Bearer preminted-jwt");
     assert.equal(seen[0]?.enc, "zstd");
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("uploadXrayReportDetailed returns granular statuses for uploaded, oidc_unavailable, disabled, and http_error", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "xray-up-det-"));
+  const file = path.join(dir, "xray-report.json");
+  fs.writeFileSync(file, JSON.stringify({ schema_version: "1.0" }), "utf8");
+  try {
+    assert.equal(
+      await uploadXrayReportDetailed({
+        reportJsonPath: file,
+        serverUrl: "https://ingest.warmstash.com",
+        oidcAudience: "warmstash.com",
+        env: { WARMSTASH_DISABLE_TELEMETRY: "true" },
+      }),
+      "disabled",
+    );
+    assert.equal(
+      await uploadXrayReportDetailed({
+        reportJsonPath: file,
+        serverUrl: "https://ingest.warmstash.com",
+        oidcAudience: "warmstash.com",
+        env: {},
+      }),
+      "oidc_unavailable",
+    );
+    assert.equal(
+      await uploadXrayReportDetailed({
+        reportJsonPath: file,
+        serverUrl: "https://ingest.warmstash.com",
+        oidcAudience: "warmstash.com",
+        preMintedToken: "tok",
+        env: {},
+        fetchImpl: async () => new Response("nope", { status: 503 }),
+      }),
+      "http_error",
+    );
+    assert.equal(
+      await uploadXrayReportDetailed({
+        reportJsonPath: file,
+        serverUrl: "https://ingest.warmstash.com",
+        oidcAudience: "warmstash.com",
+        preMintedToken: "tok",
+        env: {},
+        fetchImpl: async () => new Response("ok", { status: 202 }),
+      }),
+      "uploaded",
+    );
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
