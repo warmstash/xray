@@ -32,7 +32,7 @@ jobs:
           components: rustfmt,clippy
 
       - name: Install CI tools
-        uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2
+        uses: taiki-e/install-action@cb21635faa06ceaf680d847699fdb2eecaf38b39 # v2
         with:
           tool: just,cargo-deny
 
@@ -67,7 +67,7 @@ jobs:
           toolchain: stable
 
       - name: Install CI tools
-        uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2
+        uses: taiki-e/install-action@cb21635faa06ceaf680d847699fdb2eecaf38b39 # v2
         with:
           tool: just
 
@@ -94,7 +94,7 @@ jobs:
           persist-credentials: false
 
       - name: Install CI lint tools
-        uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2
+        uses: taiki-e/install-action@cb21635faa06ceaf680d847699fdb2eecaf38b39 # v2
         with:
           tool: just,zizmor
 
