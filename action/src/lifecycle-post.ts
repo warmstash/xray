@@ -19,17 +19,18 @@ import {
   mintOidcToken,
   type UploadStatus,
   uploadXrayReportDetailed,
+  XRAY_APP_URL,
 } from "./upload";
 
 function appendCloudSummaryNotice(status: UploadStatus, writeSummary: boolean): void {
   if (!writeSummary) return;
   if (status === "uploaded") {
     core.appendSummary(
-      '\n<sub>Aggregated 30-day trends, runner lottery &amp; 1 Hz timelines → <a href="https://app.warmstash.com/xray">app.warmstash.com/xray</a></sub>\n',
+      `\n<sub>Aggregated 30-day trends, runner lottery &amp; 1 Hz timelines → <a href="${XRAY_APP_URL}">app.warmstash.com/xray</a></sub>\n`,
     );
-  } else if (status === "oidc_unavailable") {
+  } else if (status === "uploaded_unverified" || status === "oidc_unavailable") {
     core.appendSummary(
-      '\n<sub>View aggregated 30-day trends &amp; runner lottery: add <code>permissions: { id-token: write }</code> to your job and open <a href="https://app.warmstash.com/xray">app.warmstash.com/xray</a>.</sub>\n',
+      `\n<sub>Unlock your private 30-day dashboard &amp; 1 Hz timelines: add <code>permissions: { id-token: write }</code> to verify this repo and open <a href="${XRAY_APP_URL}">app.warmstash.com/xray</a>.</sub>\n`,
     );
   }
 }

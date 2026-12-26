@@ -38,6 +38,7 @@ function resetEnv(tmpDir: string, extra: Record<string, string> = {}): () => voi
   process.env["INPUT_WRITE-SUMMARY"] = "true";
   process.env["INPUT_TELEMETRY-LEVEL"] = "standard";
   process.env["INPUT_SAMPLE-INTERVAL-MS"] = "250";
+  process.env["INPUT_SERVER-URL"] = "http://127.0.0.1:1";
   Object.assign(process.env, extra);
   process.exitCode = 0;
 
@@ -355,6 +356,8 @@ describe("lifecycle & chaos tests", () => {
     const cases: Array<{
       name: string;
       extraEnv: Record<string, string>;
+      unverifiedStatus?: number;
+      expectUrls: string[];
       expectSubstr: string;
       forbidSubstr: string;
     }> = [
@@ -364,26 +367,39 @@ describe("lifecycle & chaos tests", () => {
           ACTIONS_ID_TOKEN_REQUEST_URL: "https://token.example/oidc",
           ACTIONS_ID_TOKEN_REQUEST_TOKEN: "req-tok",
         },
+        expectUrls: ["https://ingest.warmstash.com/v1/ingest/xray"],
         expectSubstr: "Aggregated 30-day trends",
         forbidSubstr: "permissions: { id-token: write }",
       },
       {
+        name: "uploaded_unverified",
+        extraEnv: {},
+        unverifiedStatus: 202,
+        expectUrls: ["https://ingest.warmstash.com/v1/ingest/xray/unverified"],
+        expectSubstr: "Unlock your private 30-day dashboard",
+        forbidSubstr: "Aggregated 30-day trends",
+      },
+      {
         name: "oidc_unavailable",
         extraEnv: {},
+        unverifiedStatus: 503,
+        expectUrls: ["https://ingest.warmstash.com/v1/ingest/xray/unverified"],
         expectSubstr: "permissions: { id-token: write }",
         forbidSubstr: "Aggregated 30-day trends",
       },
       {
         name: "upload_report_false",
         extraEnv: { "INPUT_UPLOAD-REPORT": "false" },
+        expectUrls: [],
         expectSubstr: "",
-        forbidSubstr: "30-day trends &amp; runner lottery",
+        forbidSubstr: "Unlock your private 30-day dashboard",
       },
       {
         name: "telemetry_disabled_env",
         extraEnv: { WARMSTASH_DISABLE_TELEMETRY: "true" },
+        expectUrls: [],
         expectSubstr: "",
-        forbidSubstr: "30-day trends &amp; runner lottery",
+        forbidSubstr: "Unlock your private 30-day dashboard",
       },
     ];
 
@@ -391,8 +407,10 @@ describe("lifecycle & chaos tests", () => {
       const tmp = makeTempDir(`xray-lc-cloud-${tc.name}-`);
       const restore = resetEnv(tmp, {
         "INPUT_XRAY-PATH": REAL_BIN,
+        "INPUT_SERVER-URL": "https://ingest.warmstash.com",
         ...tc.extraEnv,
       });
+      const ingestUrls: string[] = [];
       try {
         await runPre({ platform: "linux", arch: process.arch });
         runMain();
@@ -403,14 +421,27 @@ describe("lifecycle & chaos tests", () => {
             if (url.startsWith("https://token.example/oidc")) {
               return new Response(JSON.stringify({ value: "signed-jwt" }), { status: 200 });
             }
+            ingestUrls.push(url);
+            if (url.endsWith("/v1/ingest/xray/unverified")) {
+              return new Response(JSON.stringify({ status: "unverified" }), {
+                status: tc.unverifiedStatus ?? 202,
+              });
+            }
             return new Response(JSON.stringify({ status: "accepted" }), { status: 202 });
           },
         });
         assert.equal(process.exitCode, 0, tc.name);
+        assert.deepEqual(ingestUrls, tc.expectUrls, tc.name);
         const summary = fs.readFileSync(process.env["GITHUB_STEP_SUMMARY"] ?? "", "utf8");
         if (tc.expectSubstr) {
           assert.ok(summary.includes(tc.expectSubstr), `${tc.name}: expected "${tc.expectSubstr}"`);
           assert.ok(summary.includes("https://app.warmstash.com/xray"), `${tc.name}: expected link`);
+        }
+        if (tc.name === "uploaded_unverified") {
+          assert.ok(
+            summary.includes("permissions: { id-token: write }"),
+            `${tc.name}: expected OIDC nudge`,
+          );
         }
         if (tc.forbidSubstr) {
           assert.ok(!summary.includes(tc.forbidSubstr), `${tc.name}: forbid "${tc.forbidSubstr}"`);

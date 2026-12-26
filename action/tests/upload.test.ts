@@ -60,18 +60,49 @@ test("uploadXrayReport skips without fetching when WARMSTASH_DISABLE_TELEMETRY i
   }
 });
 
-test("uploadXrayReport skips cleanly when OIDC env is absent", async () => {
+test("uploadXrayReport falls back to /v1/ingest/xray/unverified with repo headers when OIDC env is absent", async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "xray-up-"));
   const file = path.join(dir, "xray-report.json");
   fs.writeFileSync(file, JSON.stringify({ schema_version: "1.0" }), "utf8");
+  const seen: Array<{
+    url: string;
+    auth: string | null;
+    ownerId: string | null;
+    repoId: string | null;
+    repo: string | null;
+  }> = [];
   try {
     const res = await uploadXrayReport({
       reportJsonPath: file,
       serverUrl: "https://ingest.warmstash.com",
       oidcAudience: "warmstash.com",
-      env: {},
+      env: {
+        GITHUB_TOKEN: "ghs_must_never_leak",
+        GITHUB_REPOSITORY_OWNER_ID: "364883158",
+        GITHUB_REPOSITORY_ID: "1001",
+        GITHUB_REPOSITORY: "warmstash/xray",
+      },
+      fetchImpl: async (input, init) => {
+        const h = new Headers(init?.headers);
+        seen.push({
+          url: String(input),
+          auth: h.get("Authorization"),
+          ownerId: h.get("X-Warmstash-Owner-Id"),
+          repoId: h.get("X-Warmstash-Repo-Id"),
+          repo: h.get("X-Warmstash-Repository"),
+        });
+        return new Response(JSON.stringify({ status: "accepted", verified: false }), {
+          status: 202,
+        });
+      },
     });
-    assert.equal(res, false);
+    assert.equal(res, true);
+    assert.equal(seen.length, 1);
+    assert.equal(seen[0]?.url, "https://ingest.warmstash.com/v1/ingest/xray/unverified");
+    assert.equal(seen[0]?.auth, null);
+    assert.equal(seen[0]?.ownerId, "364883158");
+    assert.equal(seen[0]?.repoId, "1001");
+    assert.equal(seen[0]?.repo, "warmstash/xray");
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
@@ -154,10 +185,11 @@ test("uploadXrayReport reuses preMintedToken without calling OIDC endpoint and z
   }
 });
 
-test("uploadXrayReportDetailed returns granular statuses for uploaded, oidc_unavailable, disabled, and http_error", async () => {
+test("uploadXrayReportDetailed returns granular statuses for uploaded, uploaded_unverified, oidc_unavailable, disabled, and http_error", async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "xray-up-det-"));
   const file = path.join(dir, "xray-report.json");
   fs.writeFileSync(file, JSON.stringify({ schema_version: "1.0" }), "utf8");
+  let disabledFetchCalls = 0;
   try {
     assert.equal(
       await uploadXrayReportDetailed({
@@ -165,8 +197,23 @@ test("uploadXrayReportDetailed returns granular statuses for uploaded, oidc_unav
         serverUrl: "https://ingest.warmstash.com",
         oidcAudience: "warmstash.com",
         env: { WARMSTASH_DISABLE_TELEMETRY: "true" },
+        fetchImpl: async () => {
+          disabledFetchCalls += 1;
+          return new Response("unexpected", { status: 500 });
+        },
       }),
       "disabled",
+    );
+    assert.equal(disabledFetchCalls, 0);
+    assert.equal(
+      await uploadXrayReportDetailed({
+        reportJsonPath: file,
+        serverUrl: "https://ingest.warmstash.com",
+        oidcAudience: "warmstash.com",
+        env: {},
+        fetchImpl: async () => new Response("ok", { status: 202 }),
+      }),
+      "uploaded_unverified",
     );
     assert.equal(
       await uploadXrayReportDetailed({
@@ -174,6 +221,19 @@ test("uploadXrayReportDetailed returns granular statuses for uploaded, oidc_unav
         serverUrl: "https://ingest.warmstash.com",
         oidcAudience: "warmstash.com",
         env: {},
+        fetchImpl: async () => new Response("nope", { status: 503 }),
+      }),
+      "oidc_unavailable",
+    );
+    assert.equal(
+      await uploadXrayReportDetailed({
+        reportJsonPath: file,
+        serverUrl: "https://ingest.warmstash.com",
+        oidcAudience: "warmstash.com",
+        env: {},
+        fetchImpl: async () => {
+          throw new Error("network down");
+        },
       }),
       "oidc_unavailable",
     );

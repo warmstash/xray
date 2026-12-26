@@ -164,7 +164,7 @@ See [warmstash.com/mcp](https://warmstash.com/mcp/) for per-agent setup instruct
 | **Low overhead** | `<0.5%` CPU and `<10 MiB` RSS during sampling, plus `<100 ms` bounded workspace forensics. |
 | **Fail-open always** | Runs `post-if: always()` and exits `0` on collector/API errors. macOS and Windows emit a graceful fallback card. |
 | **Allowlist-only redaction** | Child process arguments pass a strict allowlist redactor; secrets, env vars, and source files are never collected. |
-| **Keyless OIDC cloud upload (opt-out)** | `upload-report` defaults to `true` via keyless GitHub OIDC (`permissions: { id-token: write }`, silently skipped when absent). Open [app.warmstash.com/xray](https://app.warmstash.com/xray) after installing the read-only WarmStash GitHub App to monitor aggregated 30-day trends, runner lottery spread, and 1 Hz timelines. Set `upload-report: false` or `WARMSTASH_DISABLE_TELEMETRY=true` to opt out completely. |
+| **Cloud upload (opt-out)** | `upload-report` defaults to `true`. With `permissions: { id-token: write }`, reports upload via keyless GitHub OIDC (`/v1/ingest/xray`, 90-day retention) and unlock private 30-day trends, runner lottery spread, and 1 Hz timelines at [app.warmstash.com/xray](https://app.warmstash.com/xray). Without `id-token: write`, an unverified fallback posts the sanitized report to `/v1/ingest/xray/unverified` (30-day retention, isolated from customer dashboards to prevent spoofing, never sends `GITHUB_TOKEN`). Set `upload-report: false` or `WARMSTASH_DISABLE_TELEMETRY=true` to opt out completely. |
 
 ## Key Inputs
 
@@ -180,7 +180,7 @@ See [warmstash.com/mcp](https://warmstash.com/mcp/) for per-agent setup instruct
 | `sample-interval-ms` | `1000` | `/proc` sampling interval in milliseconds (clamped `250..=5000`) |
 | `fetch-step-names` | `true` | Overlay exact YAML step names via one read-only Jobs API call (`3s` timeout, fail-open) |
 | `detect-cloud-metadata` | `true` | At most one `150ms` DMI-targeted IMDS lookup for instance/region/zone (never credentials) |
-| `upload-report` | `true` | Upload `xray-report.json` to WarmStash Cloud via keyless OIDC (opt out with `false`) |
+| `upload-report` | `true` | Upload `xray-report.json` to WarmStash Cloud via keyless OIDC (or isolated unverified fallback when `id-token: write` is absent; opt out with `false`) |
 
 See [`action.yml`](action.yml) for the complete input reference (`summary-title`, `github-token`, `xray-version`, `xray-path`, `binary-cdn-url`, `server-url`, `oidc-audience`).
 

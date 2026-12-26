@@ -70,19 +70,24 @@ export function isTelemetryDisabled(
   return raw === "1" || raw === "true" || raw === "yes";
 }
 
+export const XRAY_APP_URL = "https://app.warmstash.com/xray";
+
 export type UploadStatus =
   | "uploaded"
+  | "uploaded_unverified"
   | "disabled"
   | "oidc_unavailable"
   | "http_error"
   | "error";
+
+const skip = (reason: string) => core.info(`xray: cloud upload skipped (${reason})`);
 
 export async function uploadXrayReportDetailed(
   opts: UploadReportOptions,
 ): Promise<UploadStatus> {
   const env = opts.env ?? process.env;
   if (isTelemetryDisabled(env)) {
-    core.info("xray: cloud upload skipped (disabled via WARMSTASH_DISABLE_TELEMETRY)");
+    skip("disabled via WARMSTASH_DISABLE_TELEMETRY");
     return "disabled";
   }
   const fetchImpl = opts.fetchImpl ?? fetch;
@@ -97,13 +102,12 @@ export async function uploadXrayReportDetailed(
       .toString()
       .replace(/\/+$/, "");
   } catch (err) {
-    core.info(
-      `xray: cloud upload skipped (${err instanceof Error ? err.message : String(err)})`,
-    );
+    skip(err instanceof Error ? err.message : String(err));
     return "error";
   }
+  let token: string | null = null;
   try {
-    const token =
+    token =
       opts.preMintedToken !== undefined
         ? opts.preMintedToken
         : await mintOidcToken(
@@ -112,46 +116,53 @@ export async function uploadXrayReportDetailed(
             fetchImpl,
             Math.min(timeoutMs, 3000),
           );
-    if (!token) {
-      core.info(
-        "xray: cloud upload skipped (OIDC token unavailable) — add permissions: { id-token: write } to aggregate runs at https://app.warmstash.com/xray",
-      );
-      return "oidc_unavailable";
-    }
     const raw = readFileSync(opts.reportJsonPath);
     const compressed = tryCompressZstd(raw);
     const headers: Record<string, string> = {
-      Authorization: `Bearer ${token}`,
       "Content-Type": "application/json",
     };
     if (compressed) {
       headers["Content-Encoding"] = "zstd";
     }
-    const payload = compressed ?? raw;
-    const resp = await fetchImpl(`${baseUrl}/v1/ingest/xray`, {
+    let path = "/v1/ingest/xray/unverified";
+    if (token) {
+      headers["Authorization"] = `Bearer ${token}`;
+      path = "/v1/ingest/xray";
+    } else {
+      for (const [k, h] of [
+        ["GITHUB_REPOSITORY_OWNER_ID", "X-Warmstash-Owner-Id"],
+        ["GITHUB_REPOSITORY_ID", "X-Warmstash-Repo-Id"],
+        ["GITHUB_REPOSITORY", "X-Warmstash-Repository"],
+      ] as const) {
+        const v = env[k]?.trim();
+        if (v) headers[h] = v;
+      }
+    }
+    const resp = await fetchImpl(`${baseUrl}${path}`, {
       method: "POST",
       headers,
-      body: new Uint8Array(payload),
+      body: new Uint8Array(compressed ?? raw),
       signal: AbortSignal.timeout(timeoutMs),
     });
     if (!resp.ok) {
-      core.info(`xray: cloud upload skipped (HTTP ${resp.status})`);
-      return "http_error";
+      skip(`HTTP ${resp.status}`);
+      return token ? "http_error" : "oidc_unavailable";
     }
-    core.info(
-      "xray: report uploaded to WarmStash Cloud — view aggregated trends at https://app.warmstash.com/xray",
-    );
-    return "uploaded";
+    if (token) {
+      core.info(`xray: report uploaded — ${XRAY_APP_URL}`);
+      return "uploaded";
+    }
+    core.info(`xray: uploaded (unverified) — add id-token: write for ${XRAY_APP_URL}`);
+    return "uploaded_unverified";
   } catch (err) {
-    core.info(
-      `xray: cloud upload skipped (${err instanceof Error ? err.message : String(err)})`,
-    );
-    return "error";
+    skip(err instanceof Error ? err.message : String(err));
+    return token ? "error" : "oidc_unavailable";
   }
 }
 
 export async function uploadXrayReport(
   opts: UploadReportOptions,
 ): Promise<boolean> {
-  return (await uploadXrayReportDetailed(opts)) === "uploaded";
+  const status = await uploadXrayReportDetailed(opts);
+  return status === "uploaded" || status === "uploaded_unverified";
 }

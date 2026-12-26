@@ -1,5 +1,5 @@
 name: 'WarmStash X-Ray'
-description: 'Fail-open GitHub Actions flight recorder and resource X-Ray report (opt-out cloud upload via keyless OIDC)'
+description: 'Fail-open GitHub Actions flight recorder and resource X-Ray report (opt-out cloud upload via OIDC or unverified fallback)'
 author: 'WarmStash Team'
 branding:
   icon: 'activity'
@@ -67,7 +67,7 @@ inputs:
     required: false
     default: 'https://releases.warmstash.com'
   upload-report:
-    description: 'Upload xray-report.json to WarmStash Cloud via keyless GitHub OIDC (enabled by default; set false or WARMSTASH_DISABLE_TELEMETRY=true to opt out; fail-open when id-token: write is absent).'
+    description: 'Upload xray-report.json to WarmStash Cloud (enabled by default; set false or WARMSTASH_DISABLE_TELEMETRY=true to opt out). Uses keyless GitHub OIDC when id-token: write is granted (unlocks app.warmstash.com/xray), or an isolated unverified fallback (excluded from customer dashboards, 30-day retention, never sends GITHUB_TOKEN).'
     required: false
     default: 'true'
   server-url:
