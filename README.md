@@ -1,10 +1,25 @@
-# warmstash/xray
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/warmstash/xray/main/docs/assets/xray-header-dark.svg">
+  <img alt="warmstash/xray — GitHub Actions Flight Recorder" src="https://raw.githubusercontent.com/warmstash/xray/main/docs/assets/xray-header-light.svg" width="510" height="52">
+</picture>
 
-Fail-open GitHub Actions flight recorder and report generator with local summaries and opt-out WarmStash Cloud OIDC upload.
+[![GitHub Marketplace](https://img.shields.io/badge/Marketplace-v1-B5383A?logo=github)](https://github.com/marketplace/actions/warmstash-x-ray)
+[![CI](https://github.com/warmstash/xray/actions/workflows/ci.yml/badge.svg)](https://github.com/warmstash/xray/actions/workflows/ci.yml)
+[![License: MIT / Apache-2.0](https://img.shields.io/badge/license-MIT%20%2F%20Apache--2.0-1B1D20)](LICENSE-MIT)
+[![Overhead](https://img.shields.io/badge/overhead-%3C0.5%25%20CPU%20%C2%B7%20%3C10%20MiB%20RSS-2A6B52)](#safety-overhead--privacy)
 
-See [warmstash.com](https://warmstash.com) for full documentation, benchmarks, and cloud analytics.
+**See exactly why a GitHub Actions job is slow or crashed — in 1 line of YAML.**
 
-## Usage
+WarmStash X-Ray is a fail-open Linux flight recorder (`<0.5%` CPU, `<10 MiB` RSS) that automatically generates a visual `$GITHUB_STEP_SUMMARY`, a self-contained interactive `xray-report.html`, and a structured `xray-report.json` on every run.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/warmstash/xray/main/docs/assets/xray-report-preview-dark.svg">
+  <img alt="Sample warmstash/xray job flight recorder report showing KPI cards, synchronized 1 Hz CPU/RAM/PSI/IO timeline, per-step waterfall with bottleneck badges, Amdahl 0.0s ceiling breakdown, and actionable findings" src="https://raw.githubusercontent.com/warmstash/xray/main/docs/assets/xray-report-preview-light.svg" width="920">
+</picture>
+
+<sub>Illustrative sample of the report generated automatically with zero configuration. See <a href="https://warmstash.com">warmstash.com</a> for full documentation and benchmarks.</sub>
+
+## Quickstart (1 line, zero secrets)
 
 ```yaml
 steps:
@@ -13,35 +28,121 @@ steps:
   # ... rest of job ...
 ```
 
-On Linux (`x64`/`arm64`), `pre` captures hardware/storage topology and starts the low-overhead `xray` background sampler (`<0.5%` CPU, `<10 MiB` RSS), `main` emits early runner outputs (`cpu-model`, `cpu-cores`, `root-disk`, `kernel-version`), and `post` (`post-if: always()`) runs bounded forensics, overlays optional exact YAML step names via a single fail-open Jobs API call, renders `xray-report.json` + Markdown summary, and appends to `$GITHUB_STEP_SUMMARY`.
+On Linux (`x64`/`arm64`), `pre` starts the lightweight sampler before your steps run, `main` exports early hardware outputs for downstream gating, and `post` (`post-if: always()`) renders your summary even when a job fails. On macOS and Windows runners, it gracefully emits a basic hardware/duration fallback card and exits `0`.
 
-On macOS and Windows matrix runners, `xray` gracefully emits a basic hardware/duration fallback card and exits `0`.
+## Why Teams Add X-Ray
 
-## Capabilities
+- **Amdahl "0.0s Ceiling" Stage Breakdown:** Quantifies the maximum possible speedup for each stage (`Build`, `Test`, `OS/Toolchain`, `Checkout`, `Cache Restore` / `Cache Save`) so you never waste time optimizing a 3% stage.
+- **Per-Step Bottleneck Classification:** Tags every step with a clear badge (`🔥 CPU-Saturated`, `🐌 Single-Core`, `🧠 Memory/PSI`, `💾 Disk I/O`, `🌐 Network`, `⏸️ Idle Wait`, `✅ Light`) so you know whether to buy larger runners, parallelize, or fix I/O.
+- **Hardware Lottery & 18 Deterministic Rules (`XRAY-001`–`XRAY-018`):** Surfaces CPU SKU & tier (`fast` / `medium` / `slow`), cloud region/instance type, queue wait, Linux `7.0.0` kernel advisories, uniform git `mtime` resets, unused `/mnt` NVMe scratch disks, legacy GNU `ld` linking, swap thrashing, and elevated TCP retransmits.
+- **Automatic Failure Autopsy:** On any failed job, promotes a trailing-10s `Failure Autopsy` banner right beneath the KPI strip to pinpoint OOM kills, disk exhaustion, or stalled steps.
 
-- **Stage Footprint & Amdahl Breakdown:** CPU (`Avg Cores` · `Core-s`), Peak RAM (`+Δ`, `Shmem`, `Dirty`), Storage `Δ` (`/` and distinct `/mnt` / workspace mounts), per-device Disk R/W + `ops` + `io_ms`, and per-interface Net RX/TX per stage (`Cache Restore` and `Cache Save` split cleanly).
-- **Visual-First Summary & Mermaid Charts:** Directly visible Mermaid `pie`, `gantt` execution waterfall, Stage Footprint `xychart-beta` bars (0-based added storage with reclaimed callout), and single-metric Resource Curves, plus inline capacity gauges and compact ASCII sparklines tucked inside `<details>`.
-- **Sub-Stage Markers & Annotations (`xray mark`, `xray annotate`):** On Linux runners, `warmstash/xray` exports `$XRAY_MARKER_FILE` / `$XRAY_ANNOTATIONS_FILE` and adds `xray` to `PATH` so steps can record named phases and structured `key=value` metadata in `xray-report.json`.
-- **Output-Driven Gating & Post Artifact Upload:** `main` emits `cpu-model`, `cpu-cores`, `cpu-sku-key`, `cpu-sku-tier`, `root-disk`, `root-disk-transport`, `has-ephemeral-mnt`, and `kernel-version`; opt-in `artifact-name` uploads `xray-report.json`, `xray-summary.md`, and `xray-report.html` directly during `post` (zero runtime dependencies, Artifacts v4 Twirp + BlockBlob PUT).
-- **Cloud Telemetry Upload (Opt-Out):** By default, `warmstash/xray@v1` uploads `xray-report.json` to WarmStash Cloud via keyless GitHub OIDC (`permissions: id-token: write`, fail-open when absent). Set `upload-report: false` or `WARMSTASH_DISABLE_TELEMETRY=true` to opt out.
-- **Grouped Tool Rollups & Failure Autopsy:** Aggregates child processes by `(step, comm)` with Disk R/W and promotes a trailing-10s `Failure Autopsy` banner on failed jobs.
-- **SKU-Aware Local Diff (`xray diff`) & Self-Contained HTML:** Emits zero-CDN `xray-report.html` (`write-html: true`, `report-html-path` output) and compares any two JSON reports via `xray diff base.json head.json`.
-- **Fast Live E2E Harness:** [live-e2e.yml](.github/workflows/live-e2e.yml) verifies real multi-stage CPU/RAM/Disk `+/-` attribution, `xray mark`, `xray diff`, Failure Autopsy, and live `uses: warmstash/xray@v1` dogfooding across `ubuntu-24.04`, `ubuntu-24.04-arm`, `macos-15`, and `windows-latest`.
+## What Gets Added to `$GITHUB_STEP_SUMMARY`
 
-## Layout
+Every Linux run appends a dark/light-safe summary directly to the GitHub Actions job summary page (with native Mermaid `pie`, `gantt` waterfall, and `xychart-beta` stage/timeline charts rendered inline). Here is an excerpt of the real Markdown output:
 
-- `action.yml`: GitHub Action metadata (`node24`, `pre`/`main`/`post` with `pre-if`/`post-if: always()`).
-- `action/`: Zero-runtime-dependency TypeScript wrapper (`core`, `config`, `binary`, `api`, `fallback`, `lifecycle`).
-- `dist/`: Committed minified esbuild bundle (`bundle.js`) and entrypoint shims (`pre.js`, `main.js`, `post.js`, `<48 KiB` total).
-- `crates/xray-protocol`: Canonical `schema_version: "1.0"` structs and handoff state types.
-- `crates/xray-sampler`: Linux `/proc`, `/sys`, PSI, `statvfs`, `CONFIG_PROC_CHILDREN` subtree tracking, strict allowlist-only `argv` redactor, and background daemon.
-- `crates/xray-report`: Bounded `<100 ms` workspace forensics, step alignment, sub-stage marker splitting, stage footprint & Amdahl breakdown, 7 bottleneck badges, grouped tool rollups, Failure Autopsy, deterministic rules `XRAY-001`–`XRAY-013`, Markdown + Mermaid renderer, `diff`, and standalone HTML report.
-- `crates/xray-cli`: Zero-dependency CLI binary (`init`, `sample`, `forensics`, `mark`, `annotate`, `diff`, `report`, `<600 KiB .zst`).
-- `.github/workflows/`: `ci.yml`, `live-e2e.yml`, and static musl `release.yml`.
+| Wall-Clock | Compute | Active Cores (Avg / p95) | Peak RAM / Min Avail | Disk R / W | Net RX / TX | Min `/` Free | Findings |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **5m 18s** (`318.0s`) | **680.5** core-s | **2.14 / 3.92** of `4` | **9.4 GiB** / `6.2 GiB` | `1.6 GiB` / `4.2 GiB` | `265 MiB` / `19 MiB` | `41.8 GiB` | `2 warn · 1 tip` |
 
-## Analyze Reports with AI Agents (`@warmstash/mcp`)
+| Resource | Peak Utilization | Headroom |
+| :--- | :--- | :--- |
+| **CPU** | 🔥 `██████████` **98%** | p95 `3.92` / `4` vCPU |
+| **RAM** | 🟢 `██████░░░░` **60%** | `9.4 GiB` / `15.6 GiB` (`6.2 GiB` min free) |
+| **Disk `/`** | 🟢 `████░░░░░░` **42%** | `30.2 GiB` / `72.0 GiB` (`41.8 GiB` min free) |
 
-Analyze uploaded `xray-report.json` / `.zip` artifacts in Antigravity, Claude Code, OpenAI Codex, Cursor, VS Code, Gemini CLI, Windsurf, or Claude Desktop using the local MCP server:
+> [!CAUTION]
+> **Failure Autopsy (shown only on failed jobs) · `memory_pressure`** — Failed step `Run tests` (80.0s). Available RAM dropped below `256 MiB` during the trailing 10s before exit.
+
+> [!WARNING]
+> **XRAY-005 · Git mtime reset risk for incremental native builds** — 99% of tracked files share one checkout timestamp, which can trigger unnecessary native rebuilds.
+
+> [!WARNING]
+> **XRAY-001 · Dominant step is single-core bound** — `Run tests` averaged `1.21` / `4` cores under light RAM usage. Split or shard tests before upgrading runner size.
+
+> [!TIP]
+> **XRAY-011 · Unused ephemeral scratch disk available at `/mnt`** — Job wrote `4.2 GiB` to `/` while `140.0 GiB` on ephemeral NVMe `/mnt` sat unused.
+
+| Stage | Time & Share | 0.0s Ceiling | CPU (Avg · Core-s) | Peak RAM (+Δ) | Storage Δ (R / W) | Net (RX / TX) |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: |
+| Build/Compile | `████░░░░` `174.6s` (`55%`) | `2.22x` | `3.18` · `555.2s` | `9.4 GiB` (`+7.7 GiB`) | `+3.4 GiB` (`1.2 GiB` / `3.6 GiB`) | `12 MiB` / `4 MiB` |
+| Test | `██░░░░░░` `80.0s` (`25%`) | `1.34x` | `1.21` · `96.8s` | `3.6 GiB` (`+0.0 GiB`) | `+0.4 GiB` (`0.2 GiB` / `0.3 GiB`) | `4 MiB` / `2 MiB` |
+| OS/Toolchain | `█░░░░░░░` `34.8s` (`11%`) | `1.12x` | `0.78` · `27.1s` | `1.4 GiB` (`+0.5 GiB`) | `+0.3 GiB` (`0.1 GiB` / `0.2 GiB`) | `184 MiB` / `8 MiB` |
+| Checkout | `█░░░░░░░` `19.2s` (`6%`) | `1.06x` | `0.64` · `12.3s` | `0.9 GiB` (`+0.2 GiB`) | `+0.1 GiB` (`0.1 GiB` / `0.1 GiB`) | `65 MiB` / `5 MiB` |
+| Cache Lifecycle | `░░░░░░░░` `9.4s` (`3%`) | **`1.03x`** | `0.46` · `4.3s` | `1.7 GiB` (`+0.3 GiB`) | `+0.0 GiB` (`0.0 GiB` / `0.0 GiB`) | `0 MiB` / `0 MiB` |
+
+<details>
+<summary>See Per-Step X-Ray table, Mermaid charts &amp; ASCII vital-sign sparklines</summary>
+
+_In real GitHub Actions summaries, Mermaid `pie`, `gantt` step waterfall, and `xychart-beta` stage/timeline charts render directly above these tables._
+
+| # | Step | Stage | Duration | CPU Utilization | Peak RAM (+Δ) | Storage Δ (R / W) | Net (RX / TX) | Bottleneck |
+| ---: | :--- | :--- | ---: | :--- | ---: | ---: | ---: | :--- |
+| 1 | Checkout | Checkout | `19.2s` | `█░░░░░` `0.64` (`12.3s`) | `0.9 GiB` (`+0.2 GiB`) | `+0.1 GiB` (`0.1 GiB` / `0.1 GiB`) | `65 MiB` / `5 MiB` | 🌐 Network |
+| 2 | Install toolchain | OS/Toolchain | `34.8s` | `█░░░░░` `0.78` (`27.1s`) | `1.4 GiB` (`+0.5 GiB`) | `+0.3 GiB` (`0.1 GiB` / `0.2 GiB`) | `184 MiB` / `8 MiB` | 🌐 Network |
+| 3 | Restore cache | Cache | `9.4s` | `█░░░░░` `0.46` (`4.3s`) | `1.7 GiB` (`+0.3 GiB`) | `+0.0 GiB` (`0.0 GiB` / `0.0 GiB`) | `0 MiB` / `0 MiB` | ✅ Light |
+| 4 | Compile & link | Build | `174.6s` | `█████░` `3.18` (`555.2s`) | `9.4 GiB` (`+7.7 GiB`) | `+3.4 GiB` (`1.2 GiB` / `3.6 GiB`) | `12 MiB` / `4 MiB` | 🔥 CPU-Saturated |
+| 5 | Run tests | Test | `80.0s` | `██░░░░` `1.21` (`96.8s`) | `3.6 GiB` (`+0.0 GiB`) | `+0.4 GiB` (`0.2 GiB` / `0.3 GiB`) | `4 MiB` / `2 MiB` | 🐌 Single-Core |
+
+```text
+STAGE GOOOCBBBBBBBBBBBBBBBBBBBBBBBBBBTTTTTTTTTTT   (G=Checkout O=OS/Tools C=Cache B=Build T=Test)
+      0s                  2m 39s              5m 18s
+CPU   ▂▃▂▁▅▇█▇▇█▇▆▆▇▇▅▃▃▃▃▂   (max 3.92 / 4.0 cores)
+RAM   ▁▁▂▂▃▄▅▆▆▇█▇▆▆▅▄▃▃▃▂▁   (peak 9.4 GiB / 15.6 GiB)
+SPACE ▁▁▁▁▂▂▃▄▅▆▆▇▇▇▇██████   (peak +4.2 GiB / min 41.8 GiB free)
+PSI   ▁▁▂▁▁▂▃▂▄▆█▅▃▂▁▁▁▁▁▁▁   (mem full max 0.2%)
+DISK  ▂▄▅▂▃▅▆▆▅▆▇█▇▅▄▄▃▂▁▁▁   (peak 148.0 MiB/s)
+NET   █▇▆▅▂▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁   (peak 82.0 MiB/s)
+```
+
+</details>
+
+### Three Outputs From Every Job
+
+| Output | Best For | How to Access |
+| :--- | :--- | :--- |
+| **`$GITHUB_STEP_SUMMARY`** | Instant visual triage directly in the GitHub Actions UI | Enabled by default (`write-summary: true`) |
+| **`xray-report.html`** | Zero-CDN interactive hover timeline, waterfall & tool rollups | Enabled by default (`write-html: true`, `report-html-path`, or `artifact-name`) |
+| **`xray-report.json`** | CI diffing (`xray diff`), custom automation & AI agent analysis | Always emitted (`report-json-path`, `artifact-name`, or `report-path`) |
+
+## Common Workflows & Recipes
+
+### Save Interactive HTML + JSON Artifact
+
+Upload `xray-report.json`, `xray-summary.md`, and `xray-report.html` straight from `post` with zero extra steps:
+
+```yaml
+- uses: warmstash/xray@v1
+  with:
+    artifact-name: xray-report-${{ matrix.os }}
+    artifact-retention-days: 7
+```
+
+### Local-Only Mode & Privacy Presets
+
+Disable cloud upload and tune collection depth with `telemetry-level` (`minimal`, `lite`, `standard`, or `deep`) or fine-grained `collect` deltas:
+
+```yaml
+- uses: warmstash/xray@v1
+  with:
+    upload-report: false           # or set WARMSTASH_DISABLE_TELEMETRY=true
+    telemetry-level: lite          # minimal | lite | standard (default) | deep
+    collect: +tools,-workspace     # optional delta or explicit group list
+```
+
+### Sub-Stage Markers, Annotations & SKU-Normalized Diffs
+
+On Linux runners, `xray` is added to `PATH` with `$XRAY_MARKER_FILE` and `$XRAY_ANNOTATIONS_FILE` pre-configured so steps can mark named phases and compare any two JSON reports locally:
+
+```bash
+xray mark "integration-tests"
+xray annotate shard=2 cache_hit=true
+xray diff base/xray-report.json head/xray-report.json
+```
+
+### Analyze Reports With AI Agents (`@warmstash/mcp`)
+
+Inspect uploaded `xray-report.json` / `.zip` artifacts in Antigravity, Claude Code, OpenAI Codex, Cursor, VS Code, Gemini CLI, Windsurf, or Claude Desktop using the local MCP server:
 
 ```bash
 npx -y @warmstash/mcp install
@@ -49,9 +150,61 @@ npx -y @warmstash/mcp install
 
 See [warmstash.com/mcp](https://warmstash.com/mcp/) for per-agent setup instructions and companion skills.
 
-## Verification
+## Safety, Overhead & Privacy
+
+| Guarantee | Behavior |
+| :--- | :--- |
+| **Low overhead** | `<0.5%` CPU and `<10 MiB` RSS during sampling, plus `<100 ms` bounded workspace forensics. |
+| **Fail-open always** | Runs `post-if: always()` and exits `0` on collector/API errors. macOS and Windows emit a graceful fallback card. |
+| **Allowlist-only redaction** | Child process arguments pass a strict allowlist redactor; secrets, env vars, and source files are never collected. |
+| **Keyless OIDC cloud upload (opt-out)** | `upload-report` defaults to `true` via keyless GitHub OIDC (`permissions: { id-token: write }`, silently skipped when absent). Set `upload-report: false` or `WARMSTASH_DISABLE_TELEMETRY=true` to opt out completely. |
+
+## Key Inputs
+
+| Input | Default | Description |
+| :--- | :--- | :--- |
+| `telemetry-level` | `standard` | Preset depth: `minimal` (system only), `lite` (+placement/github), `standard` (+processes/network/workspace), or `deep` (+build-tool traces) |
+| `collect` | `""` | Delta tokens (`+tools,-workspace`) or explicit comma-separated collector groups |
+| `write-summary` | `true` | Append Markdown report to `$GITHUB_STEP_SUMMARY` |
+| `write-html` | `true` | Generate self-contained zero-CDN `xray-report.html` |
+| `artifact-name` | `""` | Upload `xray-report.json`, `xray-summary.md`, and `xray-report.html` directly from `post` |
+| `artifact-retention-days` | `0` | Retention days for uploaded artifact (`0` uses repository default) |
+| `report-path` | `""` | Directory or file prefix to copy generated report files for `actions/upload-artifact` |
+| `sample-interval-ms` | `1000` | `/proc` sampling interval in milliseconds (clamped `250..=5000`) |
+| `fetch-step-names` | `true` | Overlay exact YAML step names via one read-only Jobs API call (`3s` timeout, fail-open) |
+| `detect-cloud-metadata` | `true` | At most one `150ms` DMI-targeted IMDS lookup for instance/region/zone (never credentials) |
+| `upload-report` | `true` | Upload `xray-report.json` to WarmStash Cloud via keyless OIDC (opt out with `false`) |
+
+See [`action.yml`](action.yml) for the complete input reference (`summary-title`, `github-token`, `xray-version`, `xray-path`, `binary-cdn-url`, `server-url`, `oidc-audience`).
+
+## Key Outputs
+
+| Group | Outputs |
+| :--- | :--- |
+| **Hardware** _(emitted in `main` & `post`)_ | `cpu-model`, `cpu-cores`, `cpu-sku-key`, `cpu-sku-tier`, `root-disk`, `root-disk-transport`, `has-ephemeral-mnt`, `kernel-version` |
+| **Placement & Queue** | `runner-provider`, `cloud-provider`, `runner-region`, `runner-zone`, `instance-type`, `queue-wait-ms` |
+| **Metrics & Diagnostics** | `avg-active-cores`, `peak-mem-used-mib`, `min-root-avail-mib`, `net-rx-mib`, `net-tx-mib`, `top-bottleneck`, `findings-count` |
+| **Artifacts & Paths** | `report-json-path`, `report-md-path`, `report-html-path`, `artifact-id` |
+
+<details>
+<summary>Repository layout &amp; local verification</summary>
+
+- `action.yml`: GitHub Action metadata (`node24`, `pre`/`main`/`post` with `pre-if`/`post-if: always()`).
+- `action/`: Zero-runtime-dependency TypeScript wrapper (`core`, `config`, `binary`, `api`, `fallback`, `lifecycle`).
+- `dist/`: Committed minified esbuild bundle (`bundle.js`) and entrypoint shims (`pre.js`, `main.js`, `post.js`).
+- `crates/xray-protocol`: Canonical `schema_version: "1.0"` structs and handoff state types.
+- `crates/xray-sampler`: Linux `/proc`, `/sys`, PSI, `statvfs`, subtree tracking, allowlist-only `argv` redactor, and background daemon.
+- `crates/xray-report`: Bounded `<100 ms` workspace forensics, step alignment, sub-stage marker splitting, stage footprint & Amdahl breakdown, bottleneck badges, grouped tool rollups, Failure Autopsy, deterministic rules `XRAY-001`–`XRAY-018`, Markdown + Mermaid renderer, `diff`, and standalone HTML report.
+- `crates/xray-cli`: Zero-dependency CLI binary (`init`, `sample`, `forensics`, `mark`, `annotate`, `diff`, `report`).
+- `.github/workflows/`: `ci.yml`, `live-e2e.yml`, and static musl `release.yml`.
 
 ```bash
 just check
 just build-release
 ```
+
+</details>
+
+## License
+
+Dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your option.

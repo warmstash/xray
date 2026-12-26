@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 510 52" width="510" height="52" fill="none" role="img" aria-label="warmstash/xray — GitHub Actions Flight Recorder">
+  <title>warmstash/xray — GitHub Actions Flight Recorder</title>
+  <!-- WarmStash Continuous Rail mark -->
+  <g transform="translate(2 6) scale(1.25)">
+    <rect x="5" y="4" width="3.25" height="24" rx="0.5" fill="#1B1D20"/>
+    <rect x="13.25" y="4" width="3.25" height="24" rx="0.5" fill="#1B1D20"/>
+    <rect x="21.5" y="4" width="3.25" height="24" rx="0.5" fill="#1B1D20"/>
+    <rect x="2" y="13.5" width="22" height="5" rx="0.5" fill="#B5383A"/>
+    <circle cx="26.5" cy="16" r="3.25" fill="#B5383A"/>
+  </g>
+  <!-- Wordmark, separator, product name, divider, and subtitle -->
+  <text x="52" y="34" font-family="'IBM Plex Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="25" font-weight="600" letter-spacing="-0.03em" fill="#1B1D20">warmstash</text>
+  <text x="184" y="34" font-family="'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="22" font-weight="400" fill="#9FA5AE">/</text>
+  <text x="198" y="34" font-family="'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="22" font-weight="600" fill="#B5383A">xray</text>
+  <line x1="268" y1="14" x2="268" y2="38" stroke="#D2D5D9" stroke-width="1"/>
+  <text x="282" y="31" font-family="'IBM Plex Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13.5" font-weight="500" fill="#4A4F57">GitHub Actions Flight Recorder</text>
+</svg>
