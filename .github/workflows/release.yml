@@ -136,7 +136,15 @@ jobs:
             if [[ -z "$LAST_TAG" ]]; then
               NEXT="0.1.0"
             else
-              COMMIT_COUNT="$(git rev-list --count "${LAST_TAG}..HEAD")"
+              HEAD_SHA="$(git rev-parse HEAD)"
+              BASE_SHA="$(git merge-base "$LAST_TAG" "$HEAD_SHA" || true)"
+              if [[ -z "$BASE_SHA" ]]; then
+                BASE_SHA="$LAST_TAG"
+              fi
+              if [[ "$BASE_SHA" == "$HEAD_SHA" ]]; then
+                emit_skip "no new commits since ${LAST_TAG}"
+              fi
+              COMMIT_COUNT="$(git rev-list --count "${BASE_SHA}..HEAD")"
               if [[ "$COMMIT_COUNT" -eq 0 ]]; then
                 emit_skip "no new commits since ${LAST_TAG}"
               fi
@@ -148,8 +156,8 @@ jobs:
               LAST_MINOR="${BASH_REMATCH[2]}"
               LAST_PATCH="${BASH_REMATCH[3]}"
 
-              LOG_BODY="$(git log "${LAST_TAG}..HEAD" --format='%s%n%b')"
-              LOG_SUBJECTS="$(git log "${LAST_TAG}..HEAD" --format='%s')"
+              LOG_BODY="$(git log "${BASE_SHA}..HEAD" --format='%s%n%b')"
+              LOG_SUBJECTS="$(git log "${BASE_SHA}..HEAD" --format='%s')"
               if grep -qE '^[a-zA-Z0-9_-]+(\([^)]*\))?!:|^BREAKING[ -]CHANGE:' <<< "$LOG_BODY"; then
                 if [[ "$LAST_MAJOR" -ge 1 ]]; then
                   NEXT="$((LAST_MAJOR + 1)).0.0"
@@ -405,29 +413,35 @@ jobs:
           git config user.name "WarmStash Release"
           git config user.email "release@warmstash.com"
 
-          if [[ "$CREATE_TAG" == "true" ]]; then
-            git tag -a "$TAG" -m "WarmStash X-Ray ${TAG}" "$TARGET_SHA"
-            git_auth push origin "refs/tags/${TAG}"
-          fi
-
-          if [[ -n "$MAJOR_TAG" || -n "$EXTRA_MAJOR_TAG" ]]; then
+          if [[ "$CREATE_TAG" == "true" || -n "$MAJOR_TAG" || -n "$EXTRA_MAJOR_TAG" ]]; then
+            X64_SHA256="$(awk '{print $1}' release-assets/xray-linux-x64.sha256)"
+            ARM64_SHA256="$(awk '{print $1}' release-assets/xray-linux-arm64.sha256)"
             DIST_INDEX="$(mktemp)"
             trap 'rm -f "$DIST_INDEX"' EXIT
             GIT_INDEX_FILE="$DIST_INDEX" git read-tree --empty
-            for dist_file in action.yml README.md LICENSE-APACHE LICENSE-MIT dist/bundle.js dist/pre.js dist/main.js dist/post.js; do
+            for dist_file in action.yml README.md SECURITY.md CHANGELOG.md LICENSE-APACHE LICENSE-MIT dist/bundle.js dist/pre.js dist/main.js dist/post.js; do
               if [[ "$dist_file" == "action.yml" ]]; then
                 blob_sha="$(
-                  git show "${TARGET_SHA}:${dist_file}" | python3 -c 'import re, sys; tag = sys.argv[1]; text = sys.stdin.read(); new_text, count = re.subn(r"(  xray-version:\n(?:    [^\n]+\n)*?    default: )(\x27latest\x27|\"latest\"|latest)(\n)", lambda m: m.group(1) + chr(39) + tag + chr(39) + m.group(3), text, count=1); assert count == 1, f"expected 1 replacement, got {count}"; sys.stdout.write(new_text)' "$TAG" | git hash-object -w --stdin
+                  git show "${TARGET_SHA}:${dist_file}" | python3 -c 'import re, sys; tag = sys.argv[1]; text = sys.stdin.read(); new_text, count = re.subn(r"(  xray-version:\n(?:    [^\n]+\n)*?    default: )(?:\x27[^\x27]*\x27|\"[^\"]*\"|[^\s#]+)(\n)", lambda m: m.group(1) + chr(39) + tag + chr(39) + m.group(3), text, count=1); assert count == 1, f"expected 1 replacement, got {count}"; sys.stdout.write(new_text)' "$TAG" | git hash-object -w --stdin
                 )"
               else
                 blob_sha="$(git rev-parse "${TARGET_SHA}:${dist_file}")"
               fi
               GIT_INDEX_FILE="$DIST_INDEX" git update-index --add --cacheinfo "100644,${blob_sha},${dist_file}"
             done
+            checksums_blob="$(
+              python3 -c 'import json, sys; print(json.dumps({"version": sys.argv[1], "sha256": {"linux-x64": sys.argv[2], "linux-arm64": sys.argv[3]}}, indent=2))' "$TAG" "$X64_SHA256" "$ARM64_SHA256" | git hash-object -w --stdin
+            )"
+            GIT_INDEX_FILE="$DIST_INDEX" git update-index --add --cacheinfo "100644,${checksums_blob},dist/checksums.json"
             DIST_TREE="$(GIT_INDEX_FILE="$DIST_INDEX" git write-tree)"
-            DIST_COMMIT="$(git commit-tree "$DIST_TREE" -m "WarmStash X-Ray ${TAG} (dist)")"
+            DIST_COMMIT="$(git commit-tree "$DIST_TREE" -p "$TARGET_SHA" -m "WarmStash X-Ray ${TAG} (dist)")"
             rm -f "$DIST_INDEX"
             trap - EXIT
+          fi
+
+          if [[ "$CREATE_TAG" == "true" ]]; then
+            git tag -a "$TAG" -m "WarmStash X-Ray ${TAG}" "$DIST_COMMIT"
+            git_auth push origin "refs/tags/${TAG}"
           fi
 
           if [[ -n "$MAJOR_TAG" ]]; then

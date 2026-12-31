@@ -276,7 +276,20 @@ if (includeFailureDemo) {
 
 const summaryOut = process.env["GITHUB_STEP_SUMMARY"];
 if (summaryOut) {
-  fs.appendFileSync(summaryOut, `${md}\n---\n\n${diffMd}\n`, "utf8");
+  const binBytes = fs.existsSync(absBin) ? fs.statSync(absBin).size : 0;
+  const overheadMd = [
+    "### Measured Sampler Overhead",
+    "",
+    "| Metric | Value | Budget |",
+    "| :--- | ---: | ---: |",
+    `| Sampler CPU % | \`${report.collector_meta.sampler_cpu_pct.toFixed(3)}%\` | \`<1.0%\` |`,
+    `| Sampler CPU time | \`${report.collector_meta.sampler_cpu_ms} ms\` | - |`,
+    `| Sampler Peak RSS | \`${report.collector_meta.sampler_peak_rss_kib} KiB\` | \`<15360 KiB\` |`,
+    `| Raw Binary Size | \`${binBytes.toLocaleString("en-US")} B\` | - |`,
+    `| Samples Collected | \`${report.samples.length}\` | - |`,
+    "",
+  ].join("\n");
+  fs.appendFileSync(summaryOut, `${overheadMd}\n---\n\n${md}\n---\n\n${diffMd}\n`, "utf8");
 }
 
 console.log("Analytics E2E assertions passed:", {

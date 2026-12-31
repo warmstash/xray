@@ -1837,3 +1837,78 @@ fn markdown_summary_explains_fallback_step_source_causes() {
     let md_api_ok = render_markdown_summary(&rep, None);
     assert!(!md_api_ok.contains("> [!NOTE]"));
 }
+
+#[test]
+fn detects_aws_codebuild_and_k8s_arc_and_scopes_aws_region() {
+    use xray_report::resolve_machine_placement;
+    use xray_report::PlacementResolveInput;
+
+    let hw = base_hw(4, 16_000);
+    let anns = BTreeMap::new();
+
+    // CodeBuild runner label detection.
+    let cb_label = detect_runner_provider(&ProviderDetectInput {
+        annotations: &anns,
+        runner_labels: &["codebuild-myproject-123".to_string()],
+        provider_env_hints: &[],
+        runner_name: None,
+        runner_environment: Some("self-hosted"),
+        hardware: &hw,
+    })
+    .unwrap();
+    assert_eq!(cb_label.provider, "aws-codebuild");
+
+    // CodeBuild env detection + scoped AWS_REGION.
+    let cb_env = detect_runner_provider(&ProviderDetectInput {
+        annotations: &anns,
+        runner_labels: &[],
+        provider_env_hints: &["CODEBUILD_BUILD_ID".to_string()],
+        runner_name: None,
+        runner_environment: None,
+        hardware: &hw,
+    })
+    .unwrap();
+    assert_eq!(cb_env.provider, "aws-codebuild");
+
+    let mut aws_hints = BTreeMap::new();
+    aws_hints.insert("AWS_REGION".to_string(), "us-west-2".to_string());
+    let cb_place = resolve_machine_placement(&PlacementResolveInput {
+        annotations: &anns,
+        placement_hints: None,
+        local_placement: None,
+        provider_region_hints: &aws_hints,
+        runner_labels: &[],
+        runner_provider: Some("aws-codebuild"),
+        hardware: &hw,
+    })
+    .unwrap();
+    assert_eq!(cb_place.cloud_provider.as_deref(), Some("aws"));
+    assert_eq!(cb_place.region.as_deref(), Some("us-west-2"));
+    assert_eq!(cb_place.region_source.as_deref(), Some("provider_env"));
+
+    // Non-CodeBuild runner must NOT attribute AWS_REGION as runner placement.
+    let gh_place = resolve_machine_placement(&PlacementResolveInput {
+        annotations: &anns,
+        placement_hints: None,
+        local_placement: None,
+        provider_region_hints: &aws_hints,
+        runner_labels: &[],
+        runner_provider: Some("github-hosted"),
+        hardware: &hw,
+    })
+    .unwrap();
+    assert_eq!(gh_place.cloud_provider.as_deref(), Some("azure"));
+    assert_eq!(gh_place.region, None);
+
+    // Kubernetes ARC env detection.
+    let arc_env = detect_runner_provider(&ProviderDetectInput {
+        annotations: &anns,
+        runner_labels: &[],
+        provider_env_hints: &["ACTIONS_RUNNER_POD_NAME".to_string()],
+        runner_name: None,
+        runner_environment: None,
+        hardware: &hw,
+    })
+    .unwrap();
+    assert_eq!(arc_env.provider, "k8s-arc");
+}

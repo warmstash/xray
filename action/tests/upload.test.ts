@@ -68,6 +68,26 @@ test("loadConfig enables uploadReport by default and supports opt-out", () => {
   }
 });
 
+test("loadConfig defaults detectCloudMetadata to false and xrayVersion to pinned dist/checksums.json version", () => {
+  const savedMeta = process.env["INPUT_DETECT-CLOUD-METADATA"];
+  const savedVer = process.env["INPUT_XRAY-VERSION"];
+  try {
+    delete process.env["INPUT_DETECT-CLOUD-METADATA"];
+    delete process.env["INPUT_XRAY-VERSION"];
+    const cfg = loadConfig();
+    assert.equal(cfg.detectCloudMetadata, false);
+    assert.equal(cfg.xrayVersion, "v1.4.3");
+
+    process.env["INPUT_DETECT-CLOUD-METADATA"] = "true";
+    assert.equal(loadConfig().detectCloudMetadata, true);
+  } finally {
+    if (savedMeta === undefined) delete process.env["INPUT_DETECT-CLOUD-METADATA"];
+    else process.env["INPUT_DETECT-CLOUD-METADATA"] = savedMeta;
+    if (savedVer === undefined) delete process.env["INPUT_XRAY-VERSION"];
+    else process.env["INPUT_XRAY-VERSION"] = savedVer;
+  }
+});
+
 test("uploadXrayReport skips without fetching when WARMSTASH_DISABLE_TELEMETRY is set", async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "xray-up-"));
   const file = path.join(dir, "xray-report.json");

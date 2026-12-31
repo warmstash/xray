@@ -11,6 +11,7 @@ import {
   DEFAULT_BINARY_CDN_BASE_URL,
   FALLBACK_BINARY_CDN_BASE_URL,
   detectLinuxTarget,
+  loadPinnedChecksums,
   locateOrInstallXray,
 } from "../src/binary";
 
@@ -272,6 +273,92 @@ describe("binary downloader & verification", () => {
     } finally {
       process.off("warning", onWarning);
       await srv.close();
+      fs.rmSync(cacheDir, { recursive: true, force: true });
+    }
+  });
+
+  it("verifies pinnedSha256 without fetching .sha256, rejects tampered binary even if header matches, and re-hashes cache hits", async () => {
+    const pinned = loadPinnedChecksums();
+    assert.ok(pinned?.version && pinned.sha256["linux-x64"] && pinned.sha256["linux-arm64"]);
+
+    const raw = Buffer.from("trusted-pinned-binary", "utf8");
+    const zst = execFileSync("zstd", ["-19", "--stdout"], { input: raw });
+    const pinHash = sha256(raw);
+    const badRaw = Buffer.from("tampered-cdn-binary", "utf8");
+    const badZst = execFileSync("zstd", ["-19", "--stdout"], { input: badRaw });
+    const badHeaderHash = sha256(badRaw);
+    let sidecarHits = 0;
+
+    const okSrv = await startServer((req, res) => {
+      if (req.url?.endsWith(".sha256")) {
+        sidecarHits += 1;
+        res.writeHead(500);
+        res.end();
+        return;
+      }
+      if (req.url?.endsWith(".zst")) {
+        res.writeHead(200);
+        res.end(zst);
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    const badSrv = await startServer((req, res) => {
+      if (req.url?.endsWith(".zst")) {
+        res.writeHead(200, { "x-warmstash-sha256": badHeaderHash });
+        res.end(badZst);
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    const cacheDir = makeTempDir("xray-bin-pin-");
+    try {
+      const bin = await locateOrInstallXray({
+        version: "v9.9.9",
+        binaryCdnUrl: okSrv.url,
+        githubReleasesBaseUrl: null,
+        toolCacheDir: cacheDir,
+        skipLocalDiscovery: true,
+        platform: "linux",
+        arch: "x64",
+        pinnedSha256: pinHash,
+      });
+      assert.deepEqual(fs.readFileSync(bin), raw);
+      assert.equal(sidecarHits, 0);
+
+      // Corrupt cached file and confirm cache hit is rejected and re-downloaded.
+      fs.writeFileSync(bin, badRaw);
+      const healed = await locateOrInstallXray({
+        version: "v9.9.9",
+        binaryCdnUrl: okSrv.url,
+        githubReleasesBaseUrl: null,
+        toolCacheDir: cacheDir,
+        skipLocalDiscovery: true,
+        platform: "linux",
+        arch: "x64",
+        pinnedSha256: pinHash,
+      });
+      assert.deepEqual(fs.readFileSync(healed), raw);
+
+      await assert.rejects(
+        () =>
+          locateOrInstallXray({
+            version: "v9.9.8",
+            binaryCdnUrl: badSrv.url,
+            githubReleasesBaseUrl: null,
+            toolCacheDir: cacheDir,
+            skipLocalDiscovery: true,
+            platform: "linux",
+            arch: "x64",
+            pinnedSha256: pinHash,
+          }),
+        (err: unknown) => err instanceof ChecksumMismatchError,
+      );
+    } finally {
+      await okSrv.close();
+      await badSrv.close();
       fs.rmSync(cacheDir, { recursive: true, force: true });
     }
   });

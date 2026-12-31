@@ -76,7 +76,7 @@ export function buildMinimalToolEnv(
     ),
   );
   const markerKeys =
-    "BLACKSMITH_ENV STICKYDISK_MOUNT NSC_CACHE_PATH NSC_RUNNER_ID RUNS_ON_RUNNER_NAME WARPBUILD_RUNNER_VER WARPBUILD_RUNNER_ID WARP_CACHE_URL UBICLOUD_RUNNER_ID UBICLOUD_PROJECT DEPOT_RUNNER_ID DEPOT_BUILD_ID TENKI_RUNNER_ID BUILDJET_RUNNER_ID CIRRUS_RUNNER_ID".split(
+    "BLACKSMITH_ENV STICKYDISK_MOUNT NSC_CACHE_PATH NSC_RUNNER_ID RUNS_ON_RUNNER_NAME WARPBUILD_RUNNER_VER WARPBUILD_RUNNER_ID WARP_CACHE_URL UBICLOUD_RUNNER_ID UBICLOUD_PROJECT DEPOT_RUNNER_ID DEPOT_BUILD_ID TENKI_RUNNER_ID BUILDJET_RUNNER_ID CIRRUS_RUNNER_ID CODEBUILD_BUILD_ID CODEBUILD_BUILD_ARN CODEBUILD_SRC_DIR CODEBUILD_INITIATOR ACTIONS_RUNNER_POD_NAME KUBERNETES_SERVICE_HOST".split(
       " ",
     );
   const regionKeys =
@@ -97,6 +97,12 @@ export function buildMinimalToolEnv(
     const raw = env[k]?.trim();
     if (raw !== undefined) {
       out[k] = safeRegionRe.test(raw) ? raw : "1";
+    }
+  }
+  if (env["CODEBUILD_BUILD_ID"] !== undefined || env["CODEBUILD_BUILD_ARN"] !== undefined) {
+    for (const k of ["AWS_REGION", "AWS_DEFAULT_REGION"]) {
+      const raw = env[k]?.trim();
+      if (raw !== undefined && safeRegionRe.test(raw)) out[k] = raw;
     }
   }
   return out;

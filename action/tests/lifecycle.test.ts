@@ -119,6 +119,22 @@ describe("lifecycle & chaos tests", () => {
     assert.equal(filtered["GITHUB_TOKEN"], undefined);
     assert.equal(filtered["ACTIONS_ID_TOKEN_REQUEST_TOKEN"], undefined);
     assert.equal(filtered["ARBITRARY_SECRET"], undefined);
+
+    // Non-CodeBuild runner must NOT forward AWS_REGION.
+    const nonCb = buildMinimalToolEnv({ AWS_REGION: "us-west-2", GITHUB_JOB: "deploy" });
+    assert.equal(nonCb["AWS_REGION"], undefined);
+
+    // CodeBuild forwards marker keys as "1" and safe AWS_REGION / AWS_DEFAULT_REGION.
+    const cb = buildMinimalToolEnv({
+      CODEBUILD_BUILD_ID: "proj:12345",
+      AWS_REGION: "eu-central-1",
+      AWS_DEFAULT_REGION: "us-east-1",
+      ACTIONS_RUNNER_POD_NAME: "arc-runner-xyz",
+    });
+    assert.equal(cb["CODEBUILD_BUILD_ID"], "1");
+    assert.equal(cb["ACTIONS_RUNNER_POD_NAME"], "1");
+    assert.equal(cb["AWS_REGION"], "eu-central-1");
+    assert.equal(cb["AWS_DEFAULT_REGION"], "us-east-1");
   });
 
   it("runs full Linux happy path with real xray binary and OIDC upload", async () => {

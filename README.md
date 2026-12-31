@@ -5,12 +5,14 @@
 
 [![GitHub Marketplace](https://img.shields.io/badge/Marketplace-v1-B5383A?logo=github)](https://github.com/marketplace/actions/warmstash-x-ray)
 [![CI](https://github.com/warmstash/xray/actions/workflows/ci.yml/badge.svg)](https://github.com/warmstash/xray/actions/workflows/ci.yml)
+[![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/warmstash/xray/badge)](https://scorecard.dev/viewer/?uri=github.com/warmstash/xray)
+[![SLSA Provenance](https://img.shields.io/badge/SLSA-build%20provenance-2A6B52)](SECURITY.md#verify-slsa-build-provenance-of-release-binaries)
 [![License: MIT / Apache-2.0](https://img.shields.io/badge/license-MIT%20%2F%20Apache--2.0-1B1D20)](LICENSE-MIT)
-[![Overhead](https://img.shields.io/badge/overhead-%3C0.5%25%20CPU%20%C2%B7%20%3C10%20MiB%20RSS-2A6B52)](#safety-overhead--privacy)
+[![Overhead](https://img.shields.io/badge/overhead-%3C0.5%25%20CPU%20%C2%B7%20%3C10%20MiB%20RSS-2A6B52)](https://github.com/warmstash/xray/actions/workflows/live-e2e.yml)
 
 **See exactly why a GitHub Actions job is slow or crashed — in 1 line of YAML.**
 
-WarmStash X-Ray is a fail-open Linux flight recorder (`<0.5%` CPU, `<10 MiB` RSS) that automatically generates a visual `$GITHUB_STEP_SUMMARY`, a self-contained interactive `xray-report.html`, and a structured `xray-report.json` on every run.
+WarmStash X-Ray is a fail-open Linux flight recorder (`<0.5%` CPU, `<10 MiB` RSS) that automatically generates a visual `$GITHUB_STEP_SUMMARY` and structured `xray-report.json` on every run, plus an optional standalone zero-CDN `xray-report.html` (`write-html: true`). Supports GitHub-hosted, **AWS CodeBuild**, **Kubernetes ARC**, and self-hosted Linux containers (cgroup v1/v2 CPU quotas, throttling, and memory limits).
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/warmstash/xray/main/docs/assets/xray-report-preview-dark.svg">
@@ -129,6 +131,14 @@ NET   █▇▆▅▂▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁   (peak 82
 
 ## Common Workflows & Recipes
 
+### SHA-Pinned Example
+
+Pin `warmstash/xray@<commit-sha>` to any release commit from `.github/workflows/release.yml` to pin `action.yml`, `dist/bundle.js`, and the expected binary SHA-256 digests in `dist/checksums.json` together:
+
+```yaml
+- uses: warmstash/xray@<release-commit-sha> # v1.4.3
+```
+
 ### Save Optional JSON Artifact or Local HTML
 
 Upload `xray-report.json` and `xray-summary.md` straight from `post` (add `write-html: true` only if you also need a local standalone `xray-report.html`):
@@ -164,10 +174,12 @@ See [warmstash.com/mcp](https://warmstash.com/mcp/) for per-agent setup instruct
 
 | Guarantee | Behavior |
 | :--- | :--- |
-| **Low overhead** | `<0.5%` CPU and `<10 MiB` RSS during sampling, plus `<100 ms` bounded workspace forensics. |
+| **Low overhead** | `<0.5%` CPU and `<10 MiB` RSS during sampling, plus `<100 ms` bounded workspace forensics. Verified on every run in [`live-e2e.yml`](https://github.com/warmstash/xray/actions/workflows/live-e2e.yml) (`Measured Sampler Overhead` summary table). |
+| **Pinned supply chain** | Release binaries are verified strictly against hardcoded SHA-256 digests in [`dist/checksums.json`](dist/checksums.json) and signed with SLSA Build Provenance (`gh attestation verify`). See [`SECURITY.md`](SECURITY.md) for the 60-second audit map and [`docs/sample-xray-report.json`](docs/sample-xray-report.json) for an exact payload sample. |
 | **Fail-open always** | Runs `post-if: always()` and exits `0` on collector/API errors. macOS and Windows emit a graceful fallback card. |
+| **Runner & container support** | Detects GitHub-hosted, AWS CodeBuild (`aws-codebuild`), Kubernetes ARC (`k8s-arc`), Blacksmith, Namespace, RunsOn, WarpBuild, BuildJet, Ubicloud, Depot, Tenki, Cirrus, and self-hosted runners, with Linux cgroup v1/v2 CPU quota, throttling, and memory limit tracking. |
 | **Allowlist-only redaction** | Child process arguments pass a strict allowlist redactor; secrets, env vars, build logs, and source files are never collected. |
-| **Keyless OIDC cloud publishing** | Publishes sanitized profiles exclusively via verified keyless GitHub OIDC (`permissions: { contents: read, actions: read, id-token: write }` → `/v1/ingest/xray`, 90-day retention) with no unverified fallback and no static API keys. Connect the read-only [WarmStash GitHub App](https://github.com/apps/warmstash/installations/new) at [app.warmstash.com/xray](https://app.warmstash.com/xray) (zero source code access) to view private 30-day trends, runner lottery spread, rightsizing, and 1 Hz timelines. Missing `id-token: write` skips publishing and shows only a compact offline hardware/KPI snapshot. See [warmstash.com/privacy](https://warmstash.com/privacy/) for full retention and compliance disclosures. |
+| **Keyless OIDC cloud publishing** | Publishes sanitized profiles exclusively via verified keyless GitHub OIDC (`permissions: { contents: read, actions: read, id-token: write }` → `/v1/ingest/xray`, 90-day retention) with no unverified fallback and no static API keys. Jobs already holding `id-token: write` (e.g., AWS OIDC deploy / CodeBuild) mint a separate `warmstash.com`-audience JWT and can set `telemetry-level: lite` to omit process `argv`. Connect the read-only [WarmStash GitHub App](https://github.com/apps/warmstash/installations/new) at [app.warmstash.com/xray](https://app.warmstash.com/xray) (zero source code access) to view private 30-day trends, runner lottery spread, rightsizing, and 1 Hz timelines. Missing `id-token: write` skips publishing and shows only a compact offline hardware/KPI snapshot. See [warmstash.com/privacy](https://warmstash.com/privacy/) for full retention and compliance disclosures. |
 
 ## Key Inputs
 
@@ -182,7 +194,7 @@ See [warmstash.com/mcp](https://warmstash.com/mcp/) for per-agent setup instruct
 | `report-path` | `""` | Directory or file prefix to copy generated report files for `actions/upload-artifact` |
 | `sample-interval-ms` | `1000` | `/proc` sampling interval in milliseconds (clamped `250..=5000`) |
 | `fetch-step-names` | `true` | Overlay exact YAML step names via one read-only Jobs API call (`3s` timeout, fail-open). Requires the `github` collector group (default in `lite`/`standard`/`deep`) and `actions: read` when `permissions:` is declared. |
-| `detect-cloud-metadata` | `true` | At most one `150ms` DMI-targeted IMDS lookup for instance/region/zone (never credentials) |
+| `detect-cloud-metadata` | `false` | Opt-in bounded `150ms` DMI-targeted IMDS lookup for instance/region/zone (never credentials). Local DMI, `cloud-init`, and allowlisted env hints detect placement without IMDS. |
 | `upload-report` | `true` | Publish sanitized profile via keyless GitHub OIDC (`id-token: write` required) to unlock interactive 1 Hz timelines, 7-day previews, full step waterfalls, and `app.warmstash.com/xray` |
 | `preview-link` | `true` | Show 7-day live interactive preview link in `$GITHUB_STEP_SUMMARY` when OIDC publishing succeeds |
 

@@ -1,0 +1,7 @@
+{
+  "version": "v1.4.3",
+  "sha256": {
+    "linux-x64": "0758223a6e86a8f714b5be7e49fb307c6300a481b1354ecbee18bf9b6906d817",
+    "linux-arm64": "76317d369723a20ecb056b29eb8f00a2aea9aa039a1edcb9e5c3ff90e5f3e7a9"
+  }
+}

@@ -1173,6 +1173,12 @@ fn overlay_gha_env(ctx: &mut RunContextInput) {
         "TENKI_RUNNER_ID",
         "BUILDJET_RUNNER_ID",
         "CIRRUS_RUNNER_ID",
+        "CODEBUILD_BUILD_ID",
+        "CODEBUILD_BUILD_ARN",
+        "CODEBUILD_SRC_DIR",
+        "CODEBUILD_INITIATOR",
+        "ACTIONS_RUNNER_POD_NAME",
+        "KUBERNETES_SERVICE_HOST",
     ];
     const PROVIDER_REGION_KEYS: &[&str] = &[
         "BLACKSMITH_REGION",
@@ -1233,6 +1239,28 @@ fn overlay_gha_env(ctx: &mut RunContextInput) {
                 ctx.provider_region_hints
                     .entry((*key).to_string())
                     .or_insert_with(|| trimmed.to_string());
+            }
+        }
+    }
+    let is_codebuild = ctx
+        .provider_env_hints
+        .iter()
+        .any(|h| h.starts_with("CODEBUILD_"));
+    if is_codebuild {
+        for key in ["AWS_REGION", "AWS_DEFAULT_REGION"] {
+            if let Ok(val) = std::env::var(key) {
+                let trimmed = val.trim();
+                if trimmed != "1"
+                    && (2..=48).contains(&trimmed.len())
+                    && trimmed.as_bytes()[0].is_ascii_alphanumeric()
+                    && trimmed
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+                {
+                    ctx.provider_region_hints
+                        .entry(key.to_string())
+                        .or_insert_with(|| trimmed.to_string());
+                }
             }
         }
     }

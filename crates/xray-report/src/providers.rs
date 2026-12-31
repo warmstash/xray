@@ -220,6 +220,8 @@ fn normalize_provider_id(raw: &str) -> String {
         "depot" => "depot".to_string(),
         "tenki" => "tenki".to_string(),
         "cirrus" => "cirrus".to_string(),
+        "codebuild" | "aws-codebuild" | "aws_codebuild" => "aws-codebuild".to_string(),
+        "arc" | "k8s-arc" | "kubernetes-arc" | "actions-runner-controller" => "k8s-arc".to_string(),
         "self-hosted-aws" | "self_hosted_aws" => "self-hosted-aws".to_string(),
         "self-hosted-gcp" | "self_hosted_gcp" => "self-hosted-gcp".to_string(),
         "self-hosted-azure" | "self_hosted_azure" => "self-hosted-azure".to_string(),
@@ -261,6 +263,13 @@ fn match_third_party_token(low: &str) -> Option<&'static str> {
         Some("buildjet")
     } else if low.starts_with("cirrus-") || low == "cirrus" || low.contains("cirrus") {
         Some("cirrus")
+    } else if low.starts_with("codebuild-") || low == "codebuild" || low.contains("aws-codebuild") {
+        Some("aws-codebuild")
+    } else if low.starts_with("arc-")
+        || low == "k8s-arc"
+        || low.contains("actions-runner-controller")
+    {
+        Some("k8s-arc")
     } else {
         None
     }
@@ -295,6 +304,10 @@ fn match_env_key_provider(key: &str) -> Option<&'static str> {
         Some("buildjet")
     } else if up.starts_with("CIRRUS") {
         Some("cirrus")
+    } else if up.starts_with("CODEBUILD_") {
+        Some("aws-codebuild")
+    } else if up == "ACTIONS_RUNNER_POD_NAME" || up == "KUBERNETES_SERVICE_HOST" {
+        Some("k8s-arc")
     } else {
         None
     }
@@ -539,6 +552,19 @@ pub fn resolve_machine_placement(input: &PlacementResolveInput<'_>) -> Option<Ma
                 }
                 push_unique(&mut out.evidence, &format!("env:{key}={val}"));
             }
+            "AWS_REGION" | "AWS_DEFAULT_REGION"
+                if input.runner_provider == Some("aws-codebuild") =>
+            {
+                if set_if_empty(&mut out.cloud_provider, Some("aws"), true) {
+                    has_any = true;
+                }
+                if set_if_empty(&mut out.region, Some(val), true) {
+                    has_any = true;
+                    out.region_source = Some("provider_env".to_string());
+                    out.confidence = Some("high".to_string());
+                }
+                push_unique(&mut out.evidence, &format!("env:{key}={val}"));
+            }
             _ => {}
         }
     }
@@ -709,6 +735,9 @@ fn infer_cloud_from_hw_and_provider(
     }
     if runner_provider == Some("runs-on") {
         return Some(("aws", "provider:runs-on".to_string()));
+    }
+    if runner_provider == Some("aws-codebuild") {
+        return Some(("aws", "provider:aws-codebuild".to_string()));
     }
     None
 }

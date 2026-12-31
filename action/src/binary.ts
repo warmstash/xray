@@ -4,6 +4,7 @@ import {
   createWriteStream,
   lstatSync,
   mkdirSync,
+  readFileSync,
   renameSync,
   rmSync,
   writeFileSync,
@@ -13,7 +14,7 @@ import {
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { createZstdDecompress } from "node:zlib";
-import { assertHttpsUrl } from "./config";
+import { assertHttpsUrl, loadPinnedChecksums } from "./config";
 import * as core from "./core";
 import { type CdnPlacementHeaders, parseCdnPlacementHeaders } from "./placement";
 
@@ -47,7 +48,10 @@ export interface LocateXrayOptions {
   arch?: string;
   authToken?: string;
   authOrigin?: string;
+  pinnedSha256?: string;
 }
+
+export { loadPinnedChecksums, type PinnedChecksums } from "./config";
 
 export interface LocateXrayResult extends CdnPlacementHeaders {
   binPath: string;
@@ -445,6 +449,7 @@ async function downloadAndVerify(
   src: BinarySource,
   authToken: string | undefined,
   cachedBinPath: string,
+  pinHash?: string,
 ): Promise<LocateXrayResult> {
   const dir = dirname(cachedBinPath);
   mkdirSync(dir, { recursive: true });
@@ -455,7 +460,7 @@ async function downloadAndVerify(
     let checksumPromise: Promise<string> | undefined;
 
     if (hasZstdDecompressor()) {
-      const eagerSha = (() => {
+      const eagerSha = !pinHash && (() => {
         try {
           return new URL(src.zstUrl).hostname === "releases.warmstash.com";
         } catch {
@@ -477,7 +482,7 @@ async function downloadAndVerify(
         true,
       ).catch(() => null);
       if (zstOpened) {
-        if (!parseHeaderSha256(zstOpened.resp.headers) && !checksumPromise) {
+        if (!pinHash && !parseHeaderSha256(zstOpened.resp.headers) && !checksumPromise) {
           checksumPromise = fetchTextBounded(
             src.checksumUrl,
             src.allowedAuthOrigin,
@@ -510,7 +515,7 @@ async function downloadAndVerify(
       if (!binOpened) {
         throw new Error(`HTTP 404 fetching ${src.binaryUrl}`);
       }
-      if (!parseHeaderSha256(binOpened.resp.headers) && !checksumPromise) {
+      if (!pinHash && !parseHeaderSha256(binOpened.resp.headers) && !checksumPromise) {
         checksumPromise = fetchTextBounded(
           src.checksumUrl,
           src.allowedAuthOrigin,
@@ -532,7 +537,14 @@ async function downloadAndVerify(
     }
 
     let verifiedHex: string;
-    if (streamed.headerSha256) {
+    if (pinHash) {
+      if (!hashesEqualHex(pinHash, streamed.decompressedSha256)) {
+        throw new ChecksumMismatchError(
+          `Pinned SHA-256 mismatch for xray (${streamed.sourceUrl}): expected ${pinHash}, got ${streamed.decompressedSha256}`,
+        );
+      }
+      verifiedHex = streamed.decompressedSha256;
+    } else if (streamed.headerSha256) {
       const ok =
         hashesEqualHex(streamed.headerSha256, streamed.decompressedSha256) ||
         hashesEqualHex(streamed.headerSha256, streamed.compressedSha256);
@@ -587,6 +599,10 @@ export async function locateOrInstallXrayWithMeta(
     throw new Error("xray binary is Linux-only (x64/arm64)");
   }
   const version = sanitizeVersion(opts.version);
+  const pinned = loadPinnedChecksums();
+  const pinHash =
+    opts.pinnedSha256?.toLowerCase() ??
+    (pinned?.version === version ? pinned.sha256[target]?.toLowerCase() : undefined);
 
   // 1. Explicit path input.
   if (opts.explicitPath) {
@@ -630,11 +646,20 @@ export async function locateOrInstallXrayWithMeta(
     "xray",
   );
   if (isTrustedExecutableFile(cachedBinPath)) {
-    const st = lstatSync(cachedBinPath);
-    if ((st.mode & 0o111) === 0) {
-      chmodSync(cachedBinPath, 0o755);
+    const fileOk =
+      !pinHash ||
+      hashesEqualHex(
+        createHash("sha256").update(readFileSync(cachedBinPath)).digest("hex"),
+        pinHash,
+      );
+    if (fileOk) {
+      const st = lstatSync(cachedBinPath);
+      if ((st.mode & 0o111) === 0) {
+        chmodSync(cachedBinPath, 0o755);
+      }
+      return { binPath: cachedBinPath };
     }
-    return { binPath: cachedBinPath };
+    rmSync(cachedBinPath, { force: true });
   }
 
   // 4. Remote download (edge CDN first, direct R2 fallback when using default CDN, GitHub Releases fallback).
@@ -678,7 +703,7 @@ export async function locateOrInstallXrayWithMeta(
   const errors: string[] = [];
   for (const src of sources) {
     try {
-      const installed = await downloadAndVerify(src, opts.authToken, cachedBinPath);
+      const installed = await downloadAndVerify(src, opts.authToken, cachedBinPath, pinHash);
       core.info(`Installed verified xray binary to ${installed.binPath}`);
       return installed;
     } catch (err) {

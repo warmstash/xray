@@ -1,4 +1,4 @@
-import { chmodSync, lstatSync, mkdtempSync } from "node:fs";
+import { chmodSync, lstatSync, mkdtempSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { isAbsolute, join, relative, resolve } from "node:path";
 import * as core from "./core";
@@ -8,6 +8,23 @@ import {
   resolveCollectorGroups,
   type TelemetryLevel,
 } from "./groups";
+
+export interface PinnedChecksums {
+  version: string;
+  sha256: Partial<Record<"linux-x64" | "linux-arm64", string>>;
+}
+
+export function loadPinnedChecksums(): PinnedChecksums | null {
+  for (const p of [join(__dirname, "checksums.json"), join(__dirname, "../../dist/checksums.json")]) {
+    try {
+      const d = JSON.parse(readFileSync(p, "utf8")) as PinnedChecksums;
+      if (d?.version && d?.sha256) return d;
+    } catch {}
+  }
+  return null;
+}
+
+const defaultPinnedVersion = (): string => loadPinnedChecksums()?.version ?? "latest";
 
 export type { CollectorGroup, TelemetryLevel };
 export { presetGroups, resolveCollectorGroups };
@@ -136,7 +153,7 @@ function loadSharedConfig(enabledGroups: CollectorGroup[], detectCloudMetadata: 
     sampleIntervalMs: parseIntClamped(core.getInput("sample-interval-ms"), 1000, 250, 5000),
     artifactName: core.getInput("artifact-name"),
     artifactRetentionDays: parseIntClamped(core.getInput("artifact-retention-days"), 0, 0, Number.MAX_SAFE_INTEGER),
-    xrayVersion: core.getInput("xray-version") || "latest",
+    xrayVersion: core.getInput("xray-version") || defaultPinnedVersion(),
     xrayPath: core.getInput("xray-path"),
     binaryCdnUrl: rawCdn === undefined ? "https://releases.warmstash.com" : rawCdn.trim(),
     uploadReport: parseBool(core.getInput("upload-report"), true),
@@ -150,7 +167,7 @@ export function loadConfig(): ActionConfig {
   const level = parseTelemetryLevel(core.getInput("telemetry-level"));
   const collect = core.getInput("collect");
   const groups = resolveCollectorGroups(level, collect, core.info);
-  return loadSharedConfig(groups, parseBool(core.getInput("detect-cloud-metadata"), true));
+  return loadSharedConfig(groups, parseBool(core.getInput("detect-cloud-metadata"), false));
 }
 
 export function loadPostConfig(): ActionConfig {
