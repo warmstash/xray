@@ -57,7 +57,7 @@ inputs:
   xray-version:
     description: 'Pinned release tag of xray binary to download (defaults to this Action release; verified against hardcoded SHA-256 in dist/checksums.json).'
     required: false
-    default: 'v1.4.3'
+    default: 'v1.5.0'
   xray-path:
     description: 'Optional path to a pre-installed xray binary (skips download).'
     required: false
