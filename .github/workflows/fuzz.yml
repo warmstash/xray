@@ -51,11 +51,12 @@ jobs:
       - name: Run fuzz targets
         env:
           EVENT_NAME: ${{ github.event_name }}
+          RUSTUP_TOOLCHAIN: nightly-2026-12-25
         run: |
           set -euo pipefail
           FUZZ_SECS=15
           if [[ "$EVENT_NAME" == "schedule" ]]; then
             FUZZ_SECS=120
           fi
-          cargo fuzz run redact_cmdline -- -max_total_time="$FUZZ_SECS"
-          cargo fuzz run proc_parsers -- -max_total_time="$FUZZ_SECS"
+          cargo +nightly-2026-12-25 fuzz run redact_cmdline -- -max_total_time="$FUZZ_SECS"
+          cargo +nightly-2026-12-25 fuzz run proc_parsers -- -max_total_time="$FUZZ_SECS"
