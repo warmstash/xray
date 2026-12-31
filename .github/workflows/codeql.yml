@@ -28,32 +28,20 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - language: javascript-typescript
-            build-mode: none
-          - language: rust
-            build-mode: manual
+        language:
+          - javascript-typescript
+          - rust
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
-      - name: Install Rust toolchain
-        if: matrix.language == 'rust'
-        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
-        with:
-          toolchain: stable
-
       - name: Initialize CodeQL
         uses: github/codeql-action/init@85fbd84f16fa50e45d9220231f4d97196476e3bf # codeql-bundle-v2.27.7
         with:
           languages: ${{ matrix.language }}
-          build-mode: ${{ matrix.build-mode }}
-
-      - name: Build Rust workspace for CodeQL
-        if: matrix.language == 'rust'
-        run: cargo check --workspace --all-targets
+          build-mode: none
 
       - name: Perform CodeQL Analysis
         uses: github/codeql-action/analyze@85fbd84f16fa50e45d9220231f4d97196476e3bf # codeql-bundle-v2.27.7
