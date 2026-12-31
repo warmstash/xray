@@ -3,7 +3,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import test from "node:test";
-import { loadConfig } from "../src/config";
+import { loadConfig, loadPinnedChecksums } from "../src/config";
 import {
   isTelemetryDisabled,
   uploadXrayReport,
@@ -76,7 +76,7 @@ test("loadConfig defaults detectCloudMetadata to false and xrayVersion to pinned
     delete process.env["INPUT_XRAY-VERSION"];
     const cfg = loadConfig();
     assert.equal(cfg.detectCloudMetadata, false);
-    assert.equal(cfg.xrayVersion, "v1.4.3");
+    assert.equal(cfg.xrayVersion, loadPinnedChecksums()?.version);
 
     process.env["INPUT_DETECT-CLOUD-METADATA"] = "true";
     assert.equal(loadConfig().detectCloudMetadata, true);

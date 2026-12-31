@@ -23,7 +23,7 @@ inputs:
     required: false
     default: ''
   detect-cloud-metadata:
-    description: 'Opt-in bounded (150ms) DMI-targeted link-local cloud IMDS placement lookup (instance/region/zone only; never credentials). Off by default; local DMI, cloud-init, and allowlisted provider env hints detect cloud placement without IMDS.'
+    description: 'Opt-in bounded (150ms) DMI-targeted link-local cloud IMDS placement lookup (implemented in TypeScript action/src/placement.ts; zero networking in the Rust binary; instance/region/zone only; never credentials). Off by default; local DMI, cloud-init, and allowlisted provider env hints detect cloud placement without IMDS.'
     required: false
     default: 'false'
   write-summary:
@@ -123,7 +123,7 @@ outputs:
   findings-count:
     description: 'Number of deterministic diagnostic findings emitted.'
   runner-provider:
-    description: 'Detected runner provider (e.g. github-hosted, blacksmith, namespace, runs-on, warpbuild, ubicloud, depot, tenki, aws-codebuild, k8s-arc, self-hosted-aws, or unknown).'
+    description: 'Detected runner provider (e.g. github-hosted, blacksmith, namespace, runs-on, warpbuild, ubicloud, depot, tenki, buildjet, cirrus, aws-codebuild, aws-ecs, k8s-arc, actuated, sprinters, hyperenv, stepsecurity, garm, fly, orka, tart, nomad, local-act, self-hosted-aws/gcp/azure/hetzner/oci/digitalocean/ovh/vultr/scaleway/linode, or unknown).'
   cloud-provider:
     description: 'Detected underlying cloud provider (e.g. aws, azure, gcp, oci, hetzner, digitalocean).'
   runner-region:

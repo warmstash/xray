@@ -222,10 +222,29 @@ fn normalize_provider_id(raw: &str) -> String {
         "cirrus" => "cirrus".to_string(),
         "codebuild" | "aws-codebuild" | "aws_codebuild" => "aws-codebuild".to_string(),
         "arc" | "k8s-arc" | "kubernetes-arc" | "actions-runner-controller" => "k8s-arc".to_string(),
+        "actuated" => "actuated".to_string(),
+        "sprinters" => "sprinters".to_string(),
+        "hyperenv" => "hyperenv".to_string(),
+        "stepsecurity" | "step-security" => "stepsecurity".to_string(),
+        "garm" => "garm".to_string(),
+        "fly" | "flyio" | "fly.io" => "fly".to_string(),
+        "orka" | "macstadium" => "orka".to_string(),
+        "tart" => "tart".to_string(),
+        "aws-ecs" | "aws_ecs" | "ecs" | "fargate" => "aws-ecs".to_string(),
+        "nomad" => "nomad".to_string(),
+        "local-act" | "act" => "local-act".to_string(),
         "self-hosted-aws" | "self_hosted_aws" => "self-hosted-aws".to_string(),
         "self-hosted-gcp" | "self_hosted_gcp" => "self-hosted-gcp".to_string(),
         "self-hosted-azure" | "self_hosted_azure" => "self-hosted-azure".to_string(),
         "self-hosted-hetzner" | "self_hosted_hetzner" => "self-hosted-hetzner".to_string(),
+        "self-hosted-oci" | "self_hosted_oci" => "self-hosted-oci".to_string(),
+        "self-hosted-digitalocean" | "self_hosted_digitalocean" => {
+            "self-hosted-digitalocean".to_string()
+        }
+        "self-hosted-ovh" | "self_hosted_ovh" => "self-hosted-ovh".to_string(),
+        "self-hosted-vultr" | "self_hosted_vultr" => "self-hosted-vultr".to_string(),
+        "self-hosted-scaleway" | "self_hosted_scaleway" => "self-hosted-scaleway".to_string(),
+        "self-hosted-linode" | "self_hosted_linode" => "self-hosted-linode".to_string(),
         "self-hosted" | "self_hosted" => "self-hosted".to_string(),
         _ => low,
     }
@@ -270,6 +289,25 @@ fn match_third_party_token(low: &str) -> Option<&'static str> {
         || low.contains("actions-runner-controller")
     {
         Some("k8s-arc")
+    } else if low.starts_with("actuated-") || low == "actuated" {
+        Some("actuated")
+    } else if low.starts_with("sprinters-") || low == "sprinters" {
+        Some("sprinters")
+    } else if low.starts_with("hyperenv-") || low == "hyperenv" {
+        Some("hyperenv")
+    } else if low.starts_with("stepsecurity-")
+        || low.starts_with("step-security-")
+        || low == "stepsecurity"
+    {
+        Some("stepsecurity")
+    } else if low.starts_with("garm-") || low == "garm" {
+        Some("garm")
+    } else if low.starts_with("fly-") || low.starts_with("flyio-") || low == "fly" {
+        Some("fly")
+    } else if low.starts_with("orka-") || low.starts_with("macstadium-") || low == "orka" {
+        Some("orka")
+    } else if low.starts_with("tart-") || low == "tart" {
+        Some("tart")
     } else {
         None
     }
@@ -308,6 +346,20 @@ fn match_env_key_provider(key: &str) -> Option<&'static str> {
         Some("aws-codebuild")
     } else if up == "ACTIONS_RUNNER_POD_NAME" || up == "KUBERNETES_SERVICE_HOST" {
         Some("k8s-arc")
+    } else if up.starts_with("SPRINTERS") {
+        Some("sprinters")
+    } else if up.starts_with("FLY_") {
+        Some("fly")
+    } else if up.starts_with("ORKA_") {
+        Some("orka")
+    } else if up.starts_with("TART_") {
+        Some("tart")
+    } else if up.starts_with("ECS_CONTAINER_METADATA") {
+        Some("aws-ecs")
+    } else if up.starts_with("NOMAD_") {
+        Some("nomad")
+    } else if up == "ACT" {
+        Some("local-act")
     } else {
         None
     }
@@ -347,6 +399,48 @@ fn infer_self_hosted_cloud(hw: &HardwareFingerprint) -> Option<(&'static str, St
             format!("dmi:{vendor}")
         };
         Some(("self-hosted-hetzner", tag))
+    } else if combined.contains("oraclecloud") || combined.contains("oracle corporation") {
+        let tag = if vendor.is_empty() {
+            "dmi:OracleCloud".to_string()
+        } else {
+            format!("dmi:{vendor}")
+        };
+        Some(("self-hosted-oci", tag))
+    } else if combined.contains("digitalocean") {
+        let tag = if vendor.is_empty() {
+            "dmi:DigitalOcean".to_string()
+        } else {
+            format!("dmi:{vendor}")
+        };
+        Some(("self-hosted-digitalocean", tag))
+    } else if combined.contains("ovh") {
+        let tag = if vendor.is_empty() {
+            "dmi:OVH".to_string()
+        } else {
+            format!("dmi:{vendor}")
+        };
+        Some(("self-hosted-ovh", tag))
+    } else if combined.contains("vultr") {
+        let tag = if vendor.is_empty() {
+            "dmi:Vultr".to_string()
+        } else {
+            format!("dmi:{vendor}")
+        };
+        Some(("self-hosted-vultr", tag))
+    } else if combined.contains("scaleway") {
+        let tag = if vendor.is_empty() {
+            "dmi:Scaleway".to_string()
+        } else {
+            format!("dmi:{vendor}")
+        };
+        Some(("self-hosted-scaleway", tag))
+    } else if combined.contains("linode") || combined.contains("akamai") {
+        let tag = if vendor.is_empty() {
+            "dmi:Linode".to_string()
+        } else {
+            format!("dmi:{vendor}")
+        };
+        Some(("self-hosted-linode", tag))
     } else {
         None
     }
@@ -523,7 +617,7 @@ pub fn resolve_machine_placement(input: &PlacementResolveInput<'_>) -> Option<Ma
             continue;
         }
         match key.as_str() {
-            "RUNS_ON_AWS_REGION" => {
+            "RUNS_ON_AWS_REGION" | "SPRINTERS_REGION" => {
                 if set_if_empty(&mut out.cloud_provider, Some("aws"), true) {
                     has_any = true;
                 }
@@ -544,7 +638,7 @@ pub fn resolve_machine_placement(input: &PlacementResolveInput<'_>) -> Option<Ma
                 push_unique(&mut out.evidence, &format!("env:{key}={val}"));
             }
             "BLACKSMITH_REGION" | "WARPBUILD_REGION" | "NSC_REGION" | "DEPOT_REGION"
-            | "UBICLOUD_REGION" => {
+            | "UBICLOUD_REGION" | "FLY_REGION" | "NOMAD_REGION" => {
                 if set_if_empty(&mut out.region, Some(val), true) {
                     has_any = true;
                     out.region_source = Some("provider_env".to_string());
@@ -553,7 +647,7 @@ pub fn resolve_machine_placement(input: &PlacementResolveInput<'_>) -> Option<Ma
                 push_unique(&mut out.evidence, &format!("env:{key}={val}"));
             }
             "AWS_REGION" | "AWS_DEFAULT_REGION"
-                if input.runner_provider == Some("aws-codebuild") =>
+                if matches!(input.runner_provider, Some("aws-codebuild" | "aws-ecs")) =>
             {
                 if set_if_empty(&mut out.cloud_provider, Some("aws"), true) {
                     has_any = true;
@@ -719,6 +813,12 @@ fn infer_cloud_from_hw_and_provider(
             "self-hosted-gcp" => Some("gcp"),
             "self-hosted-azure" => Some("azure"),
             "self-hosted-hetzner" => Some("hetzner"),
+            "self-hosted-oci" => Some("oci"),
+            "self-hosted-digitalocean" => Some("digitalocean"),
+            "self-hosted-ovh" => Some("ovh"),
+            "self-hosted-vultr" => Some("vultr"),
+            "self-hosted-scaleway" => Some("scaleway"),
+            "self-hosted-linode" => Some("linode"),
             _ => None,
         };
         if let Some(c) = cloud {
@@ -733,11 +833,10 @@ fn infer_cloud_from_hw_and_provider(
             return Some(("apple", "provider:github-hosted-macos".to_string()));
         }
     }
-    if runner_provider == Some("runs-on") {
-        return Some(("aws", "provider:runs-on".to_string()));
-    }
-    if runner_provider == Some("aws-codebuild") {
-        return Some(("aws", "provider:aws-codebuild".to_string()));
+    if let Some(p @ ("runs-on" | "aws-codebuild" | "sprinters" | "hyperenv" | "aws-ecs")) =
+        runner_provider
+    {
+        return Some(("aws", format!("provider:{p}")));
     }
     None
 }

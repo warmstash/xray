@@ -1912,3 +1912,123 @@ fn detects_aws_codebuild_and_k8s_arc_and_scopes_aws_region() {
     .unwrap();
     assert_eq!(arc_env.provider, "k8s-arc");
 }
+
+#[test]
+fn detects_extended_runner_providers_and_self_hosted_clouds() {
+    use xray_report::{resolve_machine_placement, PlacementResolveInput};
+
+    let hw = base_hw(4, 16_000);
+    let anns = BTreeMap::new();
+
+    for (label, expected) in [
+        ("actuated-4cpu", "actuated"),
+        ("sprinters-m7g-xlarge", "sprinters"),
+        ("hyperenv-c7i-2xlarge", "hyperenv"),
+        ("stepsecurity-ubuntu-24.04", "stepsecurity"),
+        ("step-security-runner", "stepsecurity"),
+        ("garm-pool-linux", "garm"),
+        ("fly-iad-4c", "fly"),
+        ("orka-macos-15", "orka"),
+        ("tart-macos-15", "tart"),
+    ] {
+        let got = detect_runner_provider(&ProviderDetectInput {
+            annotations: &anns,
+            runner_labels: &[label.to_string()],
+            provider_env_hints: &[],
+            runner_name: None,
+            runner_environment: Some("self-hosted"),
+            hardware: &hw,
+        })
+        .unwrap();
+        assert_eq!(got.provider, expected, "label={label}");
+    }
+
+    for (env_key, expected) in [
+        ("SPRINTERS_JOB_ID", "sprinters"),
+        ("FLY_MACHINE_ID", "fly"),
+        ("ORKA_VM_NAME", "orka"),
+        ("TART_VM_NAME", "tart"),
+        ("ECS_CONTAINER_METADATA_URI_V4", "aws-ecs"),
+        ("NOMAD_ALLOC_ID", "nomad"),
+        ("ACT", "local-act"),
+    ] {
+        let got = detect_runner_provider(&ProviderDetectInput {
+            annotations: &anns,
+            runner_labels: &[],
+            provider_env_hints: &[env_key.to_string()],
+            runner_name: None,
+            runner_environment: None,
+            hardware: &hw,
+        })
+        .unwrap();
+        assert_eq!(got.provider, expected, "env={env_key}");
+    }
+
+    let mut sp_hints = BTreeMap::new();
+    sp_hints.insert("SPRINTERS_REGION".to_string(), "us-east-1".to_string());
+    let sp_place = resolve_machine_placement(&PlacementResolveInput {
+        annotations: &anns,
+        placement_hints: None,
+        local_placement: None,
+        provider_region_hints: &sp_hints,
+        runner_labels: &[],
+        runner_provider: Some("sprinters"),
+        hardware: &hw,
+    })
+    .unwrap();
+    assert_eq!(sp_place.cloud_provider.as_deref(), Some("aws"));
+    assert_eq!(sp_place.region.as_deref(), Some("us-east-1"));
+
+    let mut ecs_hints = BTreeMap::new();
+    ecs_hints.insert("AWS_REGION".to_string(), "eu-west-1".to_string());
+    let ecs_place = resolve_machine_placement(&PlacementResolveInput {
+        annotations: &anns,
+        placement_hints: None,
+        local_placement: None,
+        provider_region_hints: &ecs_hints,
+        runner_labels: &[],
+        runner_provider: Some("aws-ecs"),
+        hardware: &hw,
+    })
+    .unwrap();
+    assert_eq!(ecs_place.cloud_provider.as_deref(), Some("aws"));
+    assert_eq!(ecs_place.region.as_deref(), Some("eu-west-1"));
+
+    let mut fly_hints = BTreeMap::new();
+    fly_hints.insert("FLY_REGION".to_string(), "iad".to_string());
+    let fly_place = resolve_machine_placement(&PlacementResolveInput {
+        annotations: &anns,
+        placement_hints: None,
+        local_placement: None,
+        provider_region_hints: &fly_hints,
+        runner_labels: &[],
+        runner_provider: Some("fly"),
+        hardware: &hw,
+    })
+    .unwrap();
+    assert_eq!(fly_place.region.as_deref(), Some("iad"));
+
+    for (vendor, expected_provider) in [
+        ("OracleCloud.com", "self-hosted-oci"),
+        ("DigitalOcean", "self-hosted-digitalocean"),
+        ("OVHcloud", "self-hosted-ovh"),
+        ("Vultr", "self-hosted-vultr"),
+        ("Scaleway", "self-hosted-scaleway"),
+        ("Linode", "self-hosted-linode"),
+    ] {
+        let mut cloud_hw = base_hw(4, 16_000);
+        cloud_hw.dmi_sys_vendor = Some(vendor.to_string());
+        cloud_hw.dmi_product_name = Some("VPS".to_string());
+        cloud_hw.hypervisor = None;
+        let got = detect_runner_provider(&ProviderDetectInput {
+            annotations: &anns,
+            runner_labels: &["self-hosted".to_string()],
+            provider_env_hints: &[],
+            runner_name: None,
+            runner_environment: Some("self-hosted"),
+            hardware: &cloud_hw,
+        })
+        .unwrap();
+        assert_eq!(got.provider, expected_provider, "vendor={vendor}");
+    }
+}

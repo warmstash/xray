@@ -135,6 +135,24 @@ describe("lifecycle & chaos tests", () => {
     assert.equal(cb["ACTIONS_RUNNER_POD_NAME"], "1");
     assert.equal(cb["AWS_REGION"], "eu-central-1");
     assert.equal(cb["AWS_DEFAULT_REGION"], "us-east-1");
+
+    const ecs = buildMinimalToolEnv({
+      ECS_CONTAINER_METADATA_URI_V4: "http://169.254.170.2/v4/secret-task-id",
+      AWS_REGION: "ap-northeast-1",
+      FLY_MACHINE_ID: "m123",
+      FLY_REGION: "iad",
+      NOMAD_ALLOC_ID: "alloc-1",
+      ACT: "true",
+    });
+    assert.equal(ecs["ECS_CONTAINER_METADATA_URI_V4"], "1");
+    assert.equal(ecs["AWS_REGION"], "ap-northeast-1");
+    assert.equal(ecs["FLY_MACHINE_ID"], "1");
+    assert.equal(ecs["FLY_REGION"], "iad");
+    assert.equal(ecs["NOMAD_ALLOC_ID"], "1");
+    assert.equal(ecs["ACT"], "1");
+
+    const actFalse = buildMinimalToolEnv({ ACT: "false" });
+    assert.equal(actFalse["ACT"], undefined);
   });
 
   it("runs full Linux happy path with real xray binary and OIDC upload", async () => {
