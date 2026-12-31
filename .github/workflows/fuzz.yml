@@ -1,0 +1,61 @@
+name: Fuzz
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - 'crates/xray-sampler/**'
+      - 'crates/xray-protocol/**'
+      - 'fuzz/**'
+      - '.github/workflows/fuzz.yml'
+  pull_request:
+    branches:
+      - main
+    paths:
+      - 'crates/xray-sampler/**'
+      - 'crates/xray-protocol/**'
+      - 'fuzz/**'
+      - '.github/workflows/fuzz.yml'
+  schedule:
+    - cron: '41 3 * * 1'
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  fuzz:
+    name: Fuzz argv redactor & /proc parsers
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install nightly Rust toolchain
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: nightly-2026-12-25
+
+      - name: Install cargo-fuzz
+        run: cargo install --locked cargo-fuzz --version 0.13.2
+
+      - name: Run fuzz targets
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          FUZZ_SECS=15
+          if [[ "$EVENT_NAME" == "schedule" ]]; then
+            FUZZ_SECS=120
+          fi
+          cargo fuzz run redact_cmdline -- -max_total_time="$FUZZ_SECS"
+          cargo fuzz run proc_parsers -- -max_total_time="$FUZZ_SECS"

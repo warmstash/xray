@@ -1,0 +1,29 @@
+[package]
+name = "xray-fuzz"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[workspace]
+members = ["."]
+
+[dependencies]
+libfuzzer-sys = "0.4"
+xray-sampler = { path = "../crates/xray-sampler" }
+
+[[bin]]
+name = "redact_cmdline"
+path = "fuzz_targets/redact_cmdline.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "proc_parsers"
+path = "fuzz_targets/proc_parsers.rs"
+test = false
+doc = false
+bench = false
