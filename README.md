@@ -5,6 +5,8 @@
 
 [![GitHub Marketplace](https://img.shields.io/badge/Marketplace-v1-B5383A?logo=github)](https://github.com/marketplace/actions/warmstash-x-ray)
 [![CI](https://github.com/warmstash/xray/actions/workflows/ci.yml/badge.svg)](https://github.com/warmstash/xray/actions/workflows/ci.yml)
+[![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/warmstash/xray/badge)](https://scorecard.dev/viewer/?uri=github.com/warmstash/xray)
+[![OpenSSF Best Practices](https://www.bestpractices.dev/projects/19117/badge)](https://www.bestpractices.dev/projects/19117)
 [![SLSA Provenance](https://img.shields.io/badge/SLSA-build%20provenance-2A6B52)](SECURITY.md#verify-slsa-build-provenance-of-release-binaries)
 [![License: MIT / Apache-2.0](https://img.shields.io/badge/license-MIT%20%2F%20Apache--2.0-1B1D20)](LICENSE-MIT)
 [![Overhead](https://img.shields.io/badge/overhead-%3C0.5%25%20CPU%20%C2%B7%20%3C10%20MiB%20RSS-2A6B52)](https://github.com/warmstash/xray/actions/workflows/live-e2e.yml)
