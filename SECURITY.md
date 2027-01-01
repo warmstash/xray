@@ -2,9 +2,9 @@
 
 ## Reporting a Vulnerability
 
-Please report security issues privately to **security@warmstash.com**. Do not open public GitHub issues for suspected vulnerabilities.
+Please report security issues privately over HTTPS using [GitHub Private Vulnerability Reporting](https://github.com/warmstash/xray/security/advisories/new) (preferred — encrypted in transit over TLS and visible only to maintainers), or email **security@warmstash.com**. Do not open public GitHub issues for suspected vulnerabilities.
 
-We acknowledge reports promptly and coordinate fixes and release notes before public disclosure.
+We acknowledge reports promptly (within 14 days at most) and coordinate fixes and release notes before public disclosure.
 
 ## 60-Second Security Audit Map
 
